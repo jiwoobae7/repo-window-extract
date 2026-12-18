@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pilot (10 repos max) or batch (locked list)"
+        description: "pilot, swh_prepare, or batch (locked list)"
         required: true
         type: choice
-        options: [pilot, batch]
+        options: [pilot, swh_prepare, batch]
         default: pilot
       list_path:
         description: "JSONL list path in this repository"
@@ -30,7 +30,7 @@ on:
         type: number
         default: 10
       age_recipient:
-        description: "age public recipient (age1...); overrides AGE_RECIPIENT variable"
+        description: "pilot only; batch must leave blank to use AGE_RECIPIENT variable"
         required: false
         type: string
         default: ""
@@ -57,6 +57,10 @@ jobs:
       count: ${{ steps.matrix.outputs.count }}
       list_sha256: ${{ steps.matrix.outputs.list_sha256 }}
       swh_count: ${{ steps.matrix.outputs.swh_count }}
+      live_matrix: ${{ steps.matrix.outputs.live_matrix }}
+      live_count: ${{ steps.matrix.outputs.live_count }}
+      swh_matrix: ${{ steps.matrix.outputs.swh_matrix }}
+      batch_swh_count: ${{ steps.matrix.outputs.batch_swh_count }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate list and build matrix
@@ -69,8 +73,13 @@ jobs:
           BATCH_LIMIT: ${{ inputs.batch_limit }}
           REPILOT_PASSED: ${{ inputs.repilot_passed }}
           K_APPROVED: ${{ inputs.k_approved }}
+          AGE_RECIPIENT_INPUT: ${{ inputs.age_recipient }}
         run: |
           set -euo pipefail
+          if [ "$MODE" = "batch" ] && [ -n "$AGE_RECIPIENT_INPUT" ]; then
+            echo "Batch must leave age_recipient blank; repo variable is used." >&2
+            exit 2
+          fi
           args=(--mode "$MODE" --list "$LIST_PATH"
                 --offset "$BATCH_OFFSET" --limit "$BATCH_LIMIT")
           if [ -n "$LIST_SHA256" ]; then
@@ -84,15 +93,15 @@ jobs:
           fi
           python3 runner/make_matrix.py "${args[@]}"
 
-  extract:
+  extract_live:
     needs: prepare
-    if: ${{ needs.prepare.outputs.count != '0' }}
+    if: ${{ inputs.mode != 'swh_prepare' && needs.prepare.outputs.live_count != '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 20
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.live_matrix) }}
     env:
       # Built-in token only. Never add a personal token to this workflow.
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -164,6 +173,98 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: repo-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          path: out/${{ matrix.repo_key }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Fail job if extraction failed
+        if: steps.extract.outcome != 'success'
+        run: |
+          echo "Extraction failed; see status.json in the uploaded artifact."
+          cat "out/${{ matrix.repo_key }}/status.json" || true
+          exit 1
+
+  extract_swh:
+    needs: prepare
+    if: ${{ inputs.mode != 'swh_prepare' && needs.prepare.outputs.batch_swh_count != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.prepare.outputs.swh_matrix) }}
+    env:
+      # Built-in token only. Never add a personal token to this workflow.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AGE_RECIPIENT: ${{ inputs.age_recipient != '' && inputs.age_recipient || vars.AGE_RECIPIENT }}
+      ITEM_JSON: ${{ matrix.item_json }}
+      LIST_SHA256: ${{ needs.prepare.outputs.list_sha256 }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Freed once, before the extract step: live repos clone the current
+      # default-branch HEAD with full history (single-branch, --no-tags,
+      # no end-SHA truncation); gone repos fetch the SWH vault tar inside
+      # the job.  Largest known repo ~49.3 GiB vs ~117 GiB free runner
+      # disk; the runner's guard is physical only (2 GiB reserve,
+      # per-file limit = free - reserve), failures recorded too_big_disk.
+      - name: Free disk and report space
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/lib/node_modules \
+            /usr/local/.ghcup /usr/share/miniconda \
+            /usr/local/share/powershell /opt/microsoft || true
+          sudo docker image prune --all --force || true
+          sudo apt-get clean || true
+          df -h
+
+      - name: Install age v1.4.0 (official release, pinned checksum)
+        env:
+          AGE_VERSION: v1.4.0
+          AGE_TARBALL: age-v1.4.0-linux-amd64.tar.gz
+          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "/tmp/$AGE_TARBALL" \
+            "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_TARBALL"
+          echo "$AGE_SHA256  /tmp/$AGE_TARBALL" | sha256sum --check --strict
+          tar -xzf "/tmp/$AGE_TARBALL" -C /tmp
+          sudo install -m 0755 /tmp/age/age /usr/local/bin/age
+          sudo install -m 0755 /tmp/age/age-keygen /usr/local/bin/age-keygen
+          test "$(age --version)" = "v1.4.0"
+          age --version
+
+      - name: Verify frozen extractor
+        run: |
+          set -euo pipefail
+          test "$(sha256sum extractor/filelevel_extract.py | cut -d' ' -f1)" = \
+            "efbc35411322ce2019aa28480e2ae5960618a74187393239a24c3fcdfee05bfa"
+          test "$(cd extractor && python3 -c 'from filelevel_extract import extraction_hash; print(extraction_hash())')" = \
+            "3d06fcf75b58806f"
+
+      - name: HEAD clone or SWH vault fetch, and extract one repo
+        id: extract
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 runner/run_one.py \
+            --item-json "$ITEM_JSON" \
+            --out "out/${{ matrix.repo_key }}" \
+            --list-sha256 "$LIST_SHA256" \
+            --age-recipient "$AGE_RECIPIENT" \
+            --attempts 1 \
+            ${{ inputs.mode == 'swh_prepare' && '--swh-prepare-only' || '--require-cooked-swh' }}
+
+      - name: Upload per-repo artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swh-repo-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
