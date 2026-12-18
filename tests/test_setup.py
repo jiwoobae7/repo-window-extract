@@ -12,9 +12,10 @@ sys.path.insert(0, str(ROOT / "runner"))
 
 from filelevel_extract import extraction_hash  # noqa: E402
 from make_matrix import load_list  # noqa: E402
-from run_one import (add_months, canonical_csv_bytes, classify_path,  # noqa: E402
-                     git_version, head_clone, nonsoftware_aggregates,
-                     swh_clone)
+from run_one import (AGE_RECIPIENT_RE, RENAME_FLAGS, add_months,  # noqa: E402
+                     canonical_csv_bytes, classify_path, git_version,
+                     head_clone, nonsoftware_aggregates,
+                     recipient_fingerprint, swh_clone, swh_prepare)
 
 
 def main():
@@ -83,7 +84,13 @@ def main():
     assert list(inspect.signature(head_clone).parameters) == \
         ["repo", "default_branch", "dest", "fetch_timeout"]
     assert list(inspect.signature(swh_clone).parameters) == \
-        ["item", "dest", "fetch_timeout"]
+        ["item", "dest", "fetch_timeout", "require_cooked"]
+    assert AGE_RECIPIENT_RE.match("age1pqexample")
+    assert not AGE_RECIPIENT_RE.match("age1example")
+    assert recipient_fingerprint("age1pqexample")
+    assert RENAME_FLAGS == "git -c diff.renameLimit=1000 log --raw -M50%"
+    assert "swh_prepare" in runner_src
+    assert "require_cooked" in runner_src
     assert list(inspect.signature(nonsoftware_aggregates).parameters) == \
         ["clone", "entries"]
     extractor_src = extractor.read_text()
@@ -96,12 +103,14 @@ def main():
     for freed in ("/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc",
                   "/usr/local/.ghcup", "docker image prune"):
         assert freed in workflow, freed
-    for required in ("max-parallel: 20", "timeout-minutes: 360",
+    for required in ("max-parallel: 20", "max-parallel: 2",
+                     "swh_prepare", "--swh-prepare-only",
+                     "--require-cooked-swh", "timeout-minutes: 360",
                      "retention-days: 90", "secrets.GITHUB_TOKEN",
                      "df -h", "--attempts 2", "repos/repilot.jsonl",
                      "3d06fcf75b58806f", "--repilot-passed"):
         assert required in workflow, required
-    assert workflow.count("secrets.") == 1
+    assert workflow.count("secrets.") == workflow.count("secrets.GITHUB_TOKEN") == 2
 
     # Batch guards must fail closed; pilot cap is 10 incl. gone/SWH.
     for argv in (["--mode", "batch", "--list", "repos/repilot.jsonl"],

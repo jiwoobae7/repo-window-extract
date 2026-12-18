@@ -64,7 +64,7 @@ def load_list(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("pilot", "batch"), required=True)
+    parser.add_argument("--mode", choices=("pilot", "batch", "swh_prepare"), required=True)
     parser.add_argument("--list", required=True)
     parser.add_argument("--expected-sha256", default="")
     parser.add_argument("--offset", type=int, default=0)
@@ -85,27 +85,37 @@ def main():
             fail("pilot mode is capped at 10 repos")
     else:
         if not args.expected_sha256:
-            fail("batch mode requires --expected-sha256 for the locked list")
-        if not args.repilot_passed:
-            fail("batch blocked: re-pilot has not been marked passed/approved")
-        if not args.k_approved:
-            fail("batch blocked: k/minimum has not been marked approved")
+            fail("batch/swh_prepare mode requires --expected-sha256")
         if Path(args.list).as_posix() in ("repos/pilot.jsonl",
                                           "repos/repilot.jsonl"):
-            fail("batch mode may not use a pilot list")
+            fail("batch/swh_prepare mode may not use a pilot list")
+        if args.mode == "batch":
+            if not args.repilot_passed:
+                fail("batch blocked: re-pilot not passed/approved")
+            if not args.k_approved:
+                fail("batch blocked: k/minimum not approved")
 
     # All states run on Actions, gone/SWH included (18 Dec 2026).
     live = [item for item in items if item["state"] == "live"]
     swh = [item for item in items if item["state"] != "live"]
     batch = items[args.offset:args.offset + args.limit]
-    matrix = {"include": [{"item_json": json.dumps(item, separators=(",", ":")),
-                           "repo_key": item["repo_key"],
-                           "repo": item["repo"]} for item in batch]}
+    if args.mode == "swh_prepare":
+        batch = [item for item in batch if item["state"] != "live"]
+    def matrix_for(rows):
+        return {"include": [
+            {"item_json": json.dumps(item, separators=(",", ":")),
+             "repo_key": item["repo_key"], "repo": item["repo"]}
+            for item in rows]}
+    matrix = matrix_for(batch)
+    live_matrix = matrix_for([i for i in batch if i["state"] == "live"])
+    swh_matrix = matrix_for([i for i in batch if i["state"] != "live"])
     summary = {
         "mode": args.mode, "list": args.list, "list_sha256": digest,
         "total_repos": len(items), "live_repos": len(live),
         "swh_repos": len(swh), "offset": args.offset,
         "batch_repos": len(batch),
+        "batch_live_repos": len(live_matrix["include"]),
+        "batch_swh_repos": len(swh_matrix["include"]),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     github_output = os.environ.get("GITHUB_OUTPUT")
@@ -115,6 +125,10 @@ def main():
             fh.write(f"count={len(batch)}\n")
             fh.write(f"list_sha256={digest}\n")
             fh.write(f"swh_count={len(swh)}\n")
+            fh.write(f"live_matrix={json.dumps(live_matrix, separators=(',', ':'))}\n")
+            fh.write(f"live_count={len(live_matrix['include'])}\n")
+            fh.write(f"swh_matrix={json.dumps(swh_matrix, separators=(',', ':'))}\n")
+            fh.write(f"batch_swh_count={len(swh_matrix['include'])}\n")
 
 
 if __name__ == "__main__":

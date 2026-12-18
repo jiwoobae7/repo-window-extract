@@ -48,7 +48,8 @@ LEGACY_EXTRACTION_VERSION = "v2_filelevel_frozen_2026-12-17"
 LEGACY_EXTRACTION_HASH = "8694afaf318ae5c5"
 SWH_API = "https://archive.softwareheritage.org/api/1"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]+$")
+AGE_RECIPIENT_RE = re.compile(r"^age1pq[0-9a-z]+$")
+RENAME_FLAGS = "git -c diff.renameLimit=1000 log --raw -M50%"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ENTRY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 GIT_ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
@@ -82,6 +83,12 @@ class RunFailure(Exception):
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def recipient_fingerprint(age_recipient):
+    if not age_recipient:
+        return None
+    return hashlib.sha256(age_recipient.encode("utf-8")).hexdigest()
 
 
 def git_version():
@@ -227,6 +234,28 @@ def _head_sha(dest):
         capture_output=True, text=True, env=GIT_ENV).stdout.strip()
 
 
+
+def swh_prepare(item):
+    """Request/check one SWH vault without downloading or extracting."""
+    snapshot = str(item.get("swh_snapshot") or "")
+    if not HEX40_RE.match(snapshot):
+        raise RunFailure("swh_no_snapshot",
+                         "no recorded SWH snapshot; no substitute", False)
+    vault_url = f"{SWH_API}/vault/git-bare/swh:1:snp:{snapshot}/"
+    code, headers, info = _swh_http(vault_url)
+    posted_at = None
+    if code == 404 or (isinstance(info, dict) and
+                       info.get("status") == "failed" and
+                       item.get("swh_vault_retry_approved") is True):
+        code, headers, info = _swh_http(vault_url, method="POST")
+        posted_at = utcnow()
+    if code not in (200, 201, 202) or not isinstance(info, dict):
+        raise RunFailure("swh_api_error",
+                         f"SWH vault HTTP {code}: {str(info)[:300]}")
+    return {"swh_snapshot": snapshot,
+            "swh_vault_status": info.get("status"),
+            "swh_vault_posted_at": posted_at}
+
 def head_clone(repo, default_branch, dest, fetch_timeout):
     """Clone current default-branch HEAD, full history, single-branch,
     --no-tags.  No end-SHA truncation: author-date filtering happens on
@@ -287,7 +316,7 @@ def _swh_http(url, method="GET", timeout=60):
         raise RunFailure("swh_api_error", f"SWH network error: {exc}")
 
 
-def swh_clone(item, dest, fetch_timeout):
+def swh_clone(item, dest, fetch_timeout, require_cooked=False):
     """Fetch the recorded SWH vault git-bare tar inside this Actions job.
 
     Rules (18 Dec 2026): same 48h/no-swap rules as the local vault work,
@@ -567,6 +596,8 @@ def attempt_once(item, out, token, age_recipient, local_reference,
         "repo": item["repo"], "repo_key": item["repo_key"],
         "state_in_list": item.get("state"),
         "git_version": git_version(),
+        "rename_flags": RENAME_FLAGS,
+        "age_recipient_sha256": recipient_fingerprint(age_recipient),
         "extraction_hash": extraction_hash(),
         "union_window": [add_months(min_entry, -24),
                          add_months(max_entry, 62)],
@@ -601,7 +632,8 @@ def attempt_once(item, out, token, age_recipient, local_reference,
                 swh_branch=item.get("swh_branch"),
                 swh_head_revision=item.get("swh_head_revision"),
                 swh_last_snapshot_date=item.get("swh_last_snapshot_date"))
-            info = swh_clone(item, clone, fetch_timeout)
+            info = swh_clone(item, clone, fetch_timeout,
+                             require_cooked=bool(item.get("_require_cooked_swh")))
             repo_path = info.pop("repo_path")
             status.update(swh_download_bytes=info.pop("download_bytes"),
                           swh_vault_posted_at=info.pop("vault_posted_at"),
@@ -713,10 +745,16 @@ def main():
     parser.add_argument("--age-recipient", default=os.environ.get("AGE_RECIPIENT", ""))
     parser.add_argument("--attempts", type=int, default=2)
     parser.add_argument("--fetch-timeout", type=int, default=7200)
+    parser.add_argument("--swh-prepare-only", action="store_true",
+                        help="request/check SWH vault only; no download/extract")
+    parser.add_argument("--require-cooked-swh", action="store_true",
+                        help="batch: download only already-cooked SWH vaults")
     parser.add_argument("--local-reference", action="store_true",
                         help="local only: hash-only post comparison, no plaintext written")
     args = parser.parse_args()
     item = json.loads(args.item_json)
+    if args.require_cooked_swh:
+        item["_require_cooked_swh"] = True
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -726,11 +764,44 @@ def main():
         "list_sha256": args.list_sha256,
         "extraction_hash": extraction_hash(),
         "git_version": git_version(),
+        "rename_flags": RENAME_FLAGS,
+        "age_recipient_sha256": recipient_fingerprint(args.age_recipient),
         "started_at": utcnow(), "clone_deleted": True,
         "post_encrypted": not args.local_reference,
     }
     # SWH vault rules are time-based (48h window, retry once after 24h):
     # one attempt per dispatch, never an immediate in-job retry.
+    last_error = None
+    if args.swh_prepare_only:
+        try:
+            if item.get("state") not in ("gone", "local_swh"):
+                raise RunFailure("config_error",
+                                 "swh-prepare-only requires gone/SWH item", False)
+            status.update(swh_prepare(item))
+            status.update(state="success", reason="", error="", attempts=1)
+        except RunFailure as exc:
+            last_error = exc
+            status.update(reason=exc.reason, error=str(exc)[:1000], attempts=1)
+        status["finished_at"] = utcnow()
+        (out / "status.json").write_text(
+            json.dumps(status, indent=2, sort_keys=True) + "\n")
+        (out / "manifest.json").write_text(json.dumps({
+            "repo": status.get("repo"), "repo_key": status.get("repo_key"),
+            "state": status.get("state"), "reason": status.get("reason"),
+            "list_sha256": args.list_sha256,
+            "extraction_hash": status.get("extraction_hash"),
+            "git_version": status.get("git_version"),
+            "rename_flags": status.get("rename_flags"),
+            "age_recipient_sha256": status.get("age_recipient_sha256"),
+            "swh_snapshot": status.get("swh_snapshot"),
+            "swh_vault_status": status.get("swh_vault_status"),
+            "entries": [],
+        }, indent=2, sort_keys=True) + "\n")
+        write_checksums(out)
+        print(json.dumps({k: status.get(k) for k in
+                          ("repo", "repo_key", "state", "reason",
+                           "swh_vault_status")}, sort_keys=True))
+        return 0 if last_error is None else 1
     attempts = 1 if item.get("state") in ("gone", "local_swh") \
         else max(1, args.attempts)
     last_error = None
@@ -791,6 +862,8 @@ def main():
         "list_sha256": args.list_sha256,
         "extraction_hash": status.get("extraction_hash"),
         "git_version": status.get("git_version"),
+        "rename_flags": status.get("rename_flags"),
+        "age_recipient_sha256": status.get("age_recipient_sha256"),
         "source_mode": status.get("source_mode"),
         "head_sha": status.get("head_sha"),
         "swh_snapshot": status.get("swh_snapshot"),
