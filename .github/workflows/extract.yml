@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pilot (8 repos max) or batch (locked list)"
+        description: "pilot (10 repos max) or batch (locked list)"
         required: true
         type: choice
         options: [pilot, batch]
@@ -13,14 +13,14 @@ on:
         description: "JSONL list path in this repository"
         required: true
         type: string
-        default: repos/pilot.jsonl
+        default: repos/repilot.jsonl
       list_sha256:
         description: "Expected SHA-256 of the locked list (required for batch)"
         required: false
         type: string
         default: ""
       batch_offset:
-        description: "First live repo index in this batch"
+        description: "First repo index in this batch (all states run on Actions)"
         required: true
         type: number
         default: 0
@@ -28,19 +28,14 @@ on:
         description: "Repos in this batch, maximum 256"
         required: true
         type: number
-        default: 8
+        default: 10
       age_recipient:
         description: "age public recipient (age1...); overrides AGE_RECIPIENT variable"
         required: false
         type: string
         default: ""
-      pilot_full_reference:
-        description: "Pilot only: also full-clone reference and window-vs-full test"
-        required: true
-        type: boolean
-        default: true
-      window_test_passed:
-        description: "Batch only: window-clone test passed"
+      repilot_passed:
+        description: "Batch only: re-pilot passed and approved by Jiwoo"
         required: true
         type: boolean
         default: false
@@ -61,7 +56,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       count: ${{ steps.matrix.outputs.count }}
       list_sha256: ${{ steps.matrix.outputs.list_sha256 }}
-      local_swh_count: ${{ steps.matrix.outputs.local_swh_count }}
+      swh_count: ${{ steps.matrix.outputs.swh_count }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate list and build matrix
@@ -72,7 +67,7 @@ jobs:
           LIST_SHA256: ${{ inputs.list_sha256 }}
           BATCH_OFFSET: ${{ inputs.batch_offset }}
           BATCH_LIMIT: ${{ inputs.batch_limit }}
-          WINDOW_TEST_PASSED: ${{ inputs.window_test_passed }}
+          REPILOT_PASSED: ${{ inputs.repilot_passed }}
           K_APPROVED: ${{ inputs.k_approved }}
         run: |
           set -euo pipefail
@@ -81,8 +76,8 @@ jobs:
           if [ -n "$LIST_SHA256" ]; then
             args+=(--expected-sha256 "$LIST_SHA256")
           fi
-          if [ "$WINDOW_TEST_PASSED" = "true" ]; then
-            args+=(--window-test-passed)
+          if [ "$REPILOT_PASSED" = "true" ]; then
+            args+=(--repilot-passed)
           fi
           if [ "$K_APPROVED" = "true" ]; then
             args+=(--k-approved)
@@ -105,16 +100,15 @@ jobs:
       ITEM_JSON: ${{ matrix.item_json }}
       LIST_SHA256: ${{ needs.prepare.outputs.list_sha256 }}
       MODE: ${{ inputs.mode }}
-      PILOT_FULL_REFERENCE: ${{ inputs.pilot_full_reference }}
     steps:
       - uses: actions/checkout@v4
 
-      # Freed once, before the extract step: that step fetches the full
-      # default-branch history and (pilot only) then full-clones, strictly
-      # sequentially with the first clone deleted in between, so peak disk
-      # is one clone.  Giant pilot repos (patternfly ~6.6 GiB GitHub size)
-      # need this headroom; the runner's own guard is physical only
-      # (2 GiB reserve, per-file limit = free - reserve).
+      # Freed once, before the extract step: live repos clone the current
+      # default-branch HEAD with full history (single-branch, --no-tags,
+      # no end-SHA truncation); gone repos fetch the SWH vault tar inside
+      # the job.  Largest known repo ~49.3 GiB vs ~117 GiB free runner
+      # disk; the runner's guard is physical only (2 GiB reserve,
+      # per-file limit = free - reserve), failures recorded too_big_disk.
       - name: Free disk and report space
         run: |
           set -euo pipefail
@@ -148,29 +142,22 @@ jobs:
         run: |
           set -euo pipefail
           test "$(sha256sum extractor/filelevel_extract.py | cut -d' ' -f1)" = \
-            "2c2e4b6d2d894ba8066532a203a935772df21bad4fbbd83f67ad49814f2d2ae3"
+            "efbc35411322ce2019aa28480e2ae5960618a74187393239a24c3fcdfee05bfa"
           test "$(cd extractor && python3 -c 'from filelevel_extract import extraction_hash; print(extraction_hash())')" = \
-            "8694afaf318ae5c5"
+            "3d06fcf75b58806f"
 
-      - name: History clone (plus pilot full reference) and extract one repo
+      - name: HEAD clone or SWH vault fetch, and extract one repo
         id: extract
         continue-on-error: true
         run: |
           set -euo pipefail
           mkdir -p out
-          extra=()
-          if [ "$MODE" = "pilot" ] && [ "$PILOT_FULL_REFERENCE" = "true" ]; then
-            extra+=(--pilot-full-reference)
-          fi
-          if [ "$MODE" = "batch" ] && [ "$PILOT_FULL_REFERENCE" = "true" ]; then
-            echo "full-reference mode is pilot-only" >&2; exit 1
-          fi
           python3 runner/run_one.py \
             --item-json "$ITEM_JSON" \
             --out "out/${{ matrix.repo_key }}" \
             --list-sha256 "$LIST_SHA256" \
             --age-recipient "$AGE_RECIPIENT" \
-            --attempts 2 "${extra[@]}"
+            --attempts 2
 
       - name: Upload per-repo artifact
         if: always()
@@ -187,3 +174,4 @@ jobs:
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true
           exit 1
+
