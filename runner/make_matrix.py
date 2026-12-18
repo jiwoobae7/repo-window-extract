@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Validate a locked JSONL repo list and emit one Actions matrix batch."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ENTRY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def fail(message):
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def load_list(path):
+    raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    items = []
+    for lineno, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail(f"{path}:{lineno}: invalid JSON: {exc}")
+        if not REPO_RE.match(str(item.get("repo", ""))):
+            fail(f"{path}:{lineno}: bad repo")
+        if not isinstance(item.get("repo_key"), int):
+            fail(f"{path}:{lineno}: repo_key must be integer")
+        if item.get("state") not in ("live", "gone", "local_swh"):
+            fail(f"{path}:{lineno}: state must be live/gone/local_swh")
+        entries = item.get("entries")
+        if not entries:
+            fail(f"{path}:{lineno}: entries must be non-empty")
+        anchors = set()
+        for entry in entries:
+            if not ENTRY_RE.match(str(entry.get("entry_ym", ""))):
+                fail(f"{path}:{lineno}: bad entry_ym")
+            anchor = str(entry.get("anchor_id", ""))
+            if not re.match(r"^[A-Za-z0-9_.-]+$", anchor) or anchor in anchors:
+                fail(f"{path}:{lineno}: bad/duplicate anchor_id")
+            anchors.add(anchor)
+        items.append(item)
+    keys = [item["repo_key"] for item in items]
+    if len(keys) != len(set(keys)):
+        fail("duplicate repo_key: one job per unique repo is required")
+    return items, digest
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("pilot", "batch"), required=True)
+    parser.add_argument("--list", required=True)
+    parser.add_argument("--expected-sha256", default="")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=256)
+    parser.add_argument("--window-test-passed", action="store_true")
+    parser.add_argument("--k-approved", action="store_true")
+    args = parser.parse_args()
+
+    if args.offset < 0 or not (1 <= args.limit <= 256):
+        fail("offset must be >=0 and limit must be 1..256")
+    items, digest = load_list(args.list)
+    if args.expected_sha256 and args.expected_sha256.lower() != digest:
+        fail(f"list SHA-256 mismatch: {digest} != {args.expected_sha256}")
+    if args.mode == "pilot":
+        if Path(args.list).as_posix() != "repos/pilot.jsonl":
+            fail("pilot mode may only use repos/pilot.jsonl")
+        if len(items) > 8:
+            fail("pilot mode is capped at 8 repos")
+    else:
+        if not args.expected_sha256:
+            fail("batch mode requires --expected-sha256 for the locked list")
+        if not args.window_test_passed:
+            fail("batch blocked: window-clone test has not been marked passed")
+        if not args.k_approved:
+            fail("batch blocked: k/minimum has not been marked approved")
+        if Path(args.list).as_posix() == "repos/pilot.jsonl":
+            fail("batch mode may not use the pilot list")
+
+    live = [item for item in items if item["state"] == "live"]
+    local_only = [item for item in items if item["state"] != "live"]
+    batch = live[args.offset:args.offset + args.limit]
+    matrix = {"include": [{"item_json": json.dumps(item, separators=(",", ":")),
+                           "repo_key": item["repo_key"],
+                           "repo": item["repo"]} for item in batch]}
+    summary = {
+        "mode": args.mode, "list": args.list, "list_sha256": digest,
+        "total_repos": len(items), "live_repos": len(live),
+        "local_swh_repos": len(local_only), "offset": args.offset,
+        "batch_repos": len(batch),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with open(github_output, "a") as fh:
+            fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+            fh.write(f"count={len(batch)}\n")
+            fh.write(f"list_sha256={digest}\n")
+            fh.write(f"local_swh_count={len(local_only)}\n")
+
+
+if __name__ == "__main__":
+    main()
