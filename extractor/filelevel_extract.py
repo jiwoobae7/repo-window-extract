@@ -1,9 +1,12 @@
 """Frozen file-level V2 extraction, one version both groups.
 
-Config: config.json file_level_extraction (v2_filelevel_frozen_2026-12-17).
-Non-merge commits reachable from HEAD (default branch); author-date month;
-added files from git log --raw (rename detection on, status A); gross
-insertions from git diff-tree --root -r --numstat --no-renames.
+Config: config.json file_level_extraction (v2_filelevel_frozen_2026-12-18,
+re-frozen pre-outcomes after the 18 Dec pilot).
+Non-merge commits reachable from HEAD (live: current default-branch HEAD;
+gone/SWH: recorded head revision); author-date month; added files from
+git -c diff.renameLimit=1000 log --raw -M50% (explicit rename detection,
+status A); gross insertions from git diff-tree --root -r --numstat
+--no-renames.
 V2 explore iff added>=1 and gross insertions>30. Bulk iff added>=50 or
 insertions>=5000. Joined projects are re-extracted with this identical
 code/config hash; no vintage mixing."""
@@ -18,8 +21,12 @@ def extraction_hash():
 
 def extract_repo(path):
     fmt='COMMIT%x09%H%x09%ad%x09%ae%x09%s'
-    p=subprocess.run(['git','-C',str(path),'log','--no-merges',f'--format={fmt}',
-                      '--date=format:%Y-%m-%d','--raw'],capture_output=True,text=True,errors='replace',timeout=1800)
+    p=subprocess.run(['git','-c','diff.renameLimit=1000','-c','core.fsmonitor=',
+                      '-c','core.pager=cat','-c','diff.external=',
+                      '-c','core.hooksPath=/dev/null','-c','gc.auto=0',
+                      '-C',str(path),'log','--no-merges',f'--format={fmt}',
+                      '--date=format:%Y-%m-%d','--raw','-M50%'],
+                     capture_output=True,text=True,errors='replace',timeout=1800)
     if p.returncode!=0: raise RuntimeError(p.stderr[-300:])
     rec={}; cur=None
     for line in p.stdout.splitlines():
@@ -37,7 +44,10 @@ def extract_repo(path):
             if status.startswith('A'): rec[cur]['n_added']+=1
     added=[h for h,v in rec.items() if v['n_added']>=1]
     if added:
-        q=subprocess.run(['git','-C',str(path),'diff-tree','--root','-r','--numstat','--no-renames','--stdin'],
+        q=subprocess.run(['git','-c','core.fsmonitor=','-c','core.pager=cat',
+                          '-c','diff.external=','-c','core.hooksPath=/dev/null',
+                          '-c','gc.auto=0','-C',str(path),'diff-tree','--root',
+                          '-r','--numstat','--no-renames','--stdin'],
                          input='\n'.join(added)+'\n',capture_output=True,text=True,errors='replace',timeout=1800)
         if q.returncode!=0: raise RuntimeError(q.stderr[-300:])
         cur=None; tot=0

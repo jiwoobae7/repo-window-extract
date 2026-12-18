@@ -35,6 +35,15 @@ def load_list(path):
             fail(f"{path}:{lineno}: repo_key must be integer")
         if item.get("state") not in ("live", "gone", "local_swh"):
             fail(f"{path}:{lineno}: state must be live/gone/local_swh")
+        if item.get("state") in ("gone", "local_swh"):
+            # Gone/SWH extraction runs on Actions (18 Dec 2026); the list
+            # must carry the recorded SWH identity, or explicitly record
+            # that none exists (runner then fails that repo as
+            # swh_no_snapshot, no substitute).
+            for field in ("swh_origin", "swh_snapshot", "swh_branch",
+                          "swh_head_revision", "swh_last_snapshot_date"):
+                if field not in item:
+                    fail(f"{path}:{lineno}: gone repo missing {field}")
         entries = item.get("entries")
         if not entries:
             fail(f"{path}:{lineno}: entries must be non-empty")
@@ -60,7 +69,7 @@ def main():
     parser.add_argument("--expected-sha256", default="")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=256)
-    parser.add_argument("--window-test-passed", action="store_true")
+    parser.add_argument("--repilot-passed", action="store_true")
     parser.add_argument("--k-approved", action="store_true")
     args = parser.parse_args()
 
@@ -70,30 +79,32 @@ def main():
     if args.expected_sha256 and args.expected_sha256.lower() != digest:
         fail(f"list SHA-256 mismatch: {digest} != {args.expected_sha256}")
     if args.mode == "pilot":
-        if Path(args.list).as_posix() != "repos/pilot.jsonl":
-            fail("pilot mode may only use repos/pilot.jsonl")
-        if len(items) > 8:
-            fail("pilot mode is capped at 8 repos")
+        if Path(args.list).as_posix() != "repos/repilot.jsonl":
+            fail("pilot mode may only use repos/repilot.jsonl")
+        if len(items) > 10:
+            fail("pilot mode is capped at 10 repos")
     else:
         if not args.expected_sha256:
             fail("batch mode requires --expected-sha256 for the locked list")
-        if not args.window_test_passed:
-            fail("batch blocked: window-clone test has not been marked passed")
+        if not args.repilot_passed:
+            fail("batch blocked: re-pilot has not been marked passed/approved")
         if not args.k_approved:
             fail("batch blocked: k/minimum has not been marked approved")
-        if Path(args.list).as_posix() == "repos/pilot.jsonl":
-            fail("batch mode may not use the pilot list")
+        if Path(args.list).as_posix() in ("repos/pilot.jsonl",
+                                          "repos/repilot.jsonl"):
+            fail("batch mode may not use a pilot list")
 
+    # All states run on Actions, gone/SWH included (18 Dec 2026).
     live = [item for item in items if item["state"] == "live"]
-    local_only = [item for item in items if item["state"] != "live"]
-    batch = live[args.offset:args.offset + args.limit]
+    swh = [item for item in items if item["state"] != "live"]
+    batch = items[args.offset:args.offset + args.limit]
     matrix = {"include": [{"item_json": json.dumps(item, separators=(",", ":")),
                            "repo_key": item["repo_key"],
                            "repo": item["repo"]} for item in batch]}
     summary = {
         "mode": args.mode, "list": args.list, "list_sha256": digest,
         "total_repos": len(items), "live_repos": len(live),
-        "local_swh_repos": len(local_only), "offset": args.offset,
+        "swh_repos": len(swh), "offset": args.offset,
         "batch_repos": len(batch),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
@@ -103,7 +114,7 @@ def main():
             fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
             fh.write(f"count={len(batch)}\n")
             fh.write(f"list_sha256={digest}\n")
-            fh.write(f"local_swh_count={len(local_only)}\n")
+            fh.write(f"swh_count={len(swh)}\n")
 
 
 if __name__ == "__main__":

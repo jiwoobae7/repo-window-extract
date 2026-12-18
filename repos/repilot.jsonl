@@ -1,0 +1,10 @@
+{"repo_key":143513602,"repo":"JuliaData/Tables.jl","state":"live","entries":[{"anchor_id":"p01","entry_ym":"2020-09","role":"pilot"}]}
+{"repo_key":241878558,"repo":"vuejs/test-utils","state":"live","entries":[{"anchor_id":"p02","entry_ym":"2021-06","role":"pilot"}]}
+{"repo_key":25115490,"repo":"yangyangwithgnu/use_vim_as_ide","state":"live","entries":[{"anchor_id":"p03","entry_ym":"2016-11","role":"pilot"}]}
+{"repo_key":21775167,"repo":"gitskarios/Gitskarios","state":"live","entries":[{"anchor_id":"p04","entry_ym":"2016-03","role":"pilot"}]}
+{"repo_key":50232648,"repo":"ScoopInstaller/Versions","state":"live","entries":[{"anchor_id":"p05","entry_ym":"2017-09","role":"pilot"}]}
+{"repo_key":195927552,"repo":"vesoft-inc/nebula-docs","state":"live","entries":[{"anchor_id":"p06","entry_ym":"2021-11","role":"pilot"}]}
+{"repo_key":40508605,"repo":"meta/relay","state":"live","entries":[{"anchor_id":"p07","entry_ym":"2018-08","role":"pilot"}]}
+{"repo_key":122507459,"repo":"patternfly/patternfly","state":"live","entries":[{"anchor_id":"p08","entry_ym":"2021-11","role":"pilot"}]}
+{"repo_key":1344037,"repo":"myfreeweb/dotfiles","state":"gone","swh_origin":"https://github.com/myfreeweb/dotfiles","swh_snapshot":"05a6f3718cf652534d8097a87cbade32d731cad3","swh_branch":"refs/heads/master","swh_head_revision":"492110b03974fba337ca14dc89fb9b37eb5649bb","swh_last_snapshot_date":"2021-05-22T03:47:52.074000+00:00","entries":[{"anchor_id":"p09","entry_ym":"2016-05","role":"pilot"}]}
+{"repo_key":50697896,"repo":"microsoft/azure-rmsdocs","state":"gone","swh_origin":"https://github.com/Microsoft/Azure-RMSDocs","swh_snapshot":"3201c44c8b54cbc0faa49882e53e2c655589e8a6","swh_branch":"refs/heads/master","swh_head_revision":"1a305850d5ee0122dfd9946d1f43200d43c6ff81","swh_last_snapshot_date":"2021-05-22T11:17:08.706000+00:00","entries":[{"anchor_id":"p10","entry_ym":"2020-06","role":"pilot"}]}
