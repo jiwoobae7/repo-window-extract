@@ -1,0 +1,10 @@
+{"repo_key":6290993,"repo":"apache/crunch","state":"live","entries":[{"anchor_id":"t-apache-crunch-201205","entry_ym":"2012-05","role":"treated"}]}
+{"repo_key":14135471,"repo":"apache/usergrid","state":"live","entries":[{"anchor_id":"t-apache-usergrid-201310","entry_ym":"2013-10","role":"treated"}]}
+{"repo_key":20320123,"repo":"apache/incubator-retired-blur","state":"live","entries":[{"anchor_id":"t-apache-blur-201207","entry_ym":"2012-07","role":"treated"}]}
+{"repo_key":25623941,"repo":"apache/reef","state":"live","entries":[{"anchor_id":"t-apache-reef-201408","entry_ym":"2014-08","role":"treated"}]}
+{"repo_key":28174060,"repo":"apache/incubator-retired-corinthia","state":"live","entries":[{"anchor_id":"t-apache-corinthia-201412","entry_ym":"2014-12","role":"treated"}]}
+{"repo_key":34374370,"repo":"apache/incubator-retired-htrace","state":"live","entries":[{"anchor_id":"t-apache-htrace-201411","entry_ym":"2014-11","role":"treated"}]}
+{"repo_key":41348333,"repo":"apache/apex-core","state":"live","entries":[{"anchor_id":"t-apache-apex-201508","entry_ym":"2015-08","role":"treated"}]}
+{"repo_key":41348334,"repo":"apache/apex-malhar","state":"live","entries":[{"anchor_id":"t-apache-apex-201508","entry_ym":"2015-08","role":"treated"}]}
+{"repo_key":45896813,"repo":"apache/systemds","state":"live","entries":[{"anchor_id":"t-apache-systemml-201511","entry_ym":"2015-11","role":"treated"}]}
+{"repo_key":50647838,"repo":"apache/kudu","state":"live","entries":[{"anchor_id":"t-apache-kudu-201512","entry_ym":"2015-12","role":"treated"}]}
