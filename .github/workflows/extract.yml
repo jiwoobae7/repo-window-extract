@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pilot, swh_prepare, or batch (locked list)"
+        description: "pilot, swh_prepare, batch, or subject_batch (locked list)"
         required: true
         type: choice
-        options: [pilot, swh_prepare, batch]
+        options: [pilot, swh_prepare, batch, subject_batch]
         default: pilot
       list_path:
         description: "JSONL list path in this repository"
@@ -15,7 +15,7 @@ on:
         type: string
         default: repos/repilot.jsonl
       list_sha256:
-        description: "Expected SHA-256 of the locked list (required for batch)"
+        description: "Expected SHA-256 of the locked list (required for batch/subject_batch)"
         required: false
         type: string
         default: ""
@@ -30,7 +30,7 @@ on:
         type: number
         default: 10
       age_recipient:
-        description: "pilot only; batch must leave blank to use AGE_RECIPIENT variable"
+        description: "pilot only; batch/subject_batch must leave blank to use AGE_RECIPIENT variable"
         required: false
         type: string
         default: ""
@@ -41,6 +41,11 @@ on:
         default: false
       k_approved:
         description: "Batch only: k and minimum per project approved"
+        required: true
+        type: boolean
+        default: false
+      subject_approved:
+        description: "Subject_batch only: Jiwoo approved the subject-only pass"
         required: true
         type: boolean
         default: false
@@ -73,11 +78,12 @@ jobs:
           BATCH_LIMIT: ${{ inputs.batch_limit }}
           REPILOT_PASSED: ${{ inputs.repilot_passed }}
           K_APPROVED: ${{ inputs.k_approved }}
+          SUBJECT_APPROVED: ${{ inputs.subject_approved }}
           AGE_RECIPIENT_INPUT: ${{ inputs.age_recipient }}
         run: |
           set -euo pipefail
-          if [ "$MODE" = "batch" ] && [ -n "$AGE_RECIPIENT_INPUT" ]; then
-            echo "Batch must leave age_recipient blank; repo variable is used." >&2
+          if { [ "$MODE" = "batch" ] || [ "$MODE" = "subject_batch" ]; } && [ -n "$AGE_RECIPIENT_INPUT" ]; then
+            echo "Batch/subject_batch must leave age_recipient blank; repo variable is used." >&2
             exit 2
           fi
           args=(--mode "$MODE" --list "$LIST_PATH"
@@ -90,6 +96,9 @@ jobs:
           fi
           if [ "$K_APPROVED" = "true" ]; then
             args+=(--k-approved)
+          fi
+          if [ "$SUBJECT_APPROVED" = "true" ]; then
+            args+=(--subject-approved)
           fi
           python3 runner/make_matrix.py "${args[@]}"
 
@@ -166,13 +175,14 @@ jobs:
             --out "out/${{ matrix.repo_key }}" \
             --list-sha256 "$LIST_SHA256" \
             --age-recipient "$AGE_RECIPIENT" \
-            --attempts 2
+            --attempts 2 \
+            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }}
 
       - name: Upload per-repo artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: repo-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'subject_batch' && 'subject-repo' || 'repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
@@ -258,13 +268,14 @@ jobs:
             --list-sha256 "$LIST_SHA256" \
             --age-recipient "$AGE_RECIPIENT" \
             --attempts 1 \
-            ${{ inputs.mode == 'swh_prepare' && '--swh-prepare-only' || '--require-cooked-swh' }}
+            ${{ inputs.mode == 'swh_prepare' && '--swh-prepare-only' || '--require-cooked-swh' }} \
+            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }}
 
       - name: Upload per-repo artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swh-repo-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
