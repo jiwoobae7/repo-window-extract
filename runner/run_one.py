@@ -18,6 +18,19 @@ Current size is reported but never used to skip a repo; only a physical
 disk/file-size failure is recorded as too_big_disk.  Local reference
 mode (hash-only, no post-entry plaintext written) exists for tests and
 reference comparison only; it is never a batch substitute.
+
+Subject-only pass (--subject-batch, approved 20 Dec 2026): fetch the
+recorded head_sha exactly (never current HEAD; gone repos via the same
+SWH vault, whose head revision must equal head_sha), recompute the V2
+canonical pre/post CSV hashes in-job and compare them with the expected
+hashes carried in the list (pass/fail booleans only; no hash values, no
+post-entry counts or values are recorded), and only on a full match
+write per-entry subject files (sha, month, subject truncated to 150
+chars; same author-date window entry-24..entry+62, non-merge) with
+BOTH pre and post age-encrypted.  No plaintext subject is uploaded;
+clone and temporary plaintext are deleted.  A hash mismatch fails the
+repo and writes no subject files.  There is no local-reference variant:
+a valid age1pq recipient is always required.
 """
 
 import argparse
@@ -72,6 +85,9 @@ ROW_FIELDS = [
     "month", "author_email_sha256", "n_added", "insertions", "v2_explore",
     "bulk_flag", "squash_flag", "extraction_version", "extraction_hash",
 ]
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SUBJECT_FIELDS = ["sha", "month", "subject"]
+SUBJECT_MAX_CHARS = 150
 
 
 class RunFailure(Exception):
@@ -727,6 +743,290 @@ def attempt_once(item, out, token, age_recipient, local_reference,
     return status
 
 
+def validate_subject_item(item):
+    """Subject list item: base fields plus the recorded head_sha and,
+    per entry, the expected V2 canonical hashes from the original
+    batch manifest (pre_csv_sha256 / post_plaintext_csv_sha256)."""
+    validate_item(item)
+    head_sha = str(item.get("head_sha") or "")
+    if not HEX40_RE.match(head_sha):
+        raise RunFailure("config_error",
+                         "subject item requires recorded head_sha (40 hex)",
+                         False)
+    if item.get("state") in ("gone", "local_swh") and \
+            str(item.get("swh_head_revision") or "") != head_sha:
+        raise RunFailure(
+            "config_error",
+            "gone subject item head_sha must equal swh_head_revision", False)
+    for entry in item["entries"]:
+        for field in ("expected_pre_csv_sha256",
+                      "expected_post_plaintext_csv_sha256"):
+            if not SHA256_RE.match(str(entry.get(field) or "")):
+                raise RunFailure(
+                    "config_error",
+                    f"entry {entry.get('anchor_id')} requires {field} "
+                    "(64 lowercase hex)", False)
+
+
+def head_sha_clone(repo, recorded_head_sha, dest, fetch_timeout, url=None):
+    """Fetch exactly the recorded head_sha, full history, --no-tags.
+
+    Never falls back to current HEAD: if the recorded commit is no
+    longer fetchable (e.g. force-pushed away), the repo fails as
+    head_sha_unavailable.  Disk guard is physical only, as head_clone.
+    `url` exists for synthetic tests against a local remote."""
+    if not HEX40_RE.match(recorded_head_sha or ""):
+        raise RunFailure("config_error", "bad recorded head_sha", False)
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    free, file_limit = _disk_guard(dest)
+    secs = 0.0
+    try:
+        proc, elapsed = run_command(
+            ["git", "init", "--quiet", str(dest)], 120)
+        secs += elapsed
+        if proc.returncode != 0:
+            raise RunFailure("fetch_error", proc.stderr[-1000:])
+        proc, elapsed = run_command(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(dest),
+             "remote", "add", "origin",
+             url or f"https://github.com/{repo}.git"], 120)
+        secs += elapsed
+        if proc.returncode != 0:
+            raise RunFailure("fetch_error", proc.stderr[-1000:])
+        proc, elapsed = run_command(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(dest),
+             "fetch", "--no-tags", "--no-write-fetch-head", "origin",
+             recorded_head_sha],
+            fetch_timeout, file_size_limit=file_limit)
+        secs += elapsed
+        if proc.returncode != 0:
+            err = proc.stderr[-1000:]
+            if ("File too large" in err or "No space left" in err
+                    or "disk quota" in err.lower()):
+                raise RunFailure(
+                    "too_big_disk",
+                    f"recorded-head fetch exceeded physical disk/file "
+                    f"limit; free_before={free}; "
+                    f"partial_bytes={dir_bytes(dest)}; {err}",
+                    retryable=False)
+            if ("not our ref" in err or "couldn't find remote ref" in err
+                    or "unadvertised object" in err
+                    or "Server does not allow request for unadvertised" in err):
+                raise RunFailure(
+                    "head_sha_unavailable",
+                    "recorded head_sha not fetchable; no fallback to "
+                    f"current HEAD; {err}", retryable=False)
+            raise RunFailure("fetch_error", err)
+        for args in (["git", "-c", "core.hooksPath=/dev/null", "-C",
+                      str(dest), "update-ref", "refs/heads/extract-head",
+                      recorded_head_sha],
+                     ["git", "-c", "core.hooksPath=/dev/null", "-C",
+                      str(dest), "symbolic-ref", "HEAD",
+                      "refs/heads/extract-head"]):
+            proc, elapsed = run_command(args, 120)
+            secs += elapsed
+            if proc.returncode != 0:
+                raise RunFailure("fetch_error", proc.stderr[-500:],
+                                 retryable=False)
+        head = _head_sha(dest)
+        if head != recorded_head_sha:
+            raise RunFailure(
+                "head_sha_unavailable",
+                f"fetched HEAD {head} != recorded head_sha", retryable=False)
+        return {"secs": round(secs, 2), "bytes": dir_bytes(dest),
+                "head": head, "free_before": free}
+    except BaseException as exc:
+        exc.partial_bytes = dir_bytes(dest) if dest.exists() else 0
+        exc.secs = round(secs, 2)
+        raise
+
+
+def subject_csv_bytes(records):
+    """sha, month, subject (truncated to 150 chars), sorted by
+    (month, sha).  Records are the frozen extractor's non-merge rows,
+    already window-filtered by the caller."""
+    rows = [{"sha": rec["sha"], "month": rec["month"],
+             "subject": (rec.get("subject") or "")[:SUBJECT_MAX_CHARS]}
+            for rec in records]
+    rows.sort(key=lambda r: (r["month"], r["sha"]))
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=SUBJECT_FIELDS,
+                            lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode()
+
+
+def _age_encrypt_bytes(data, encrypted, age_recipient, plain):
+    try:
+        plain.write_bytes(data)
+        proc = subprocess.run(
+            ["age", "-r", age_recipient, "-o", str(encrypted), str(plain)],
+            capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0:
+            raise RunFailure("encryption_error",
+                             f"age failed: {proc.stderr[-500:]}", False)
+    finally:
+        if plain.exists():
+            plain.unlink()
+    if not encrypted.exists():
+        raise RunFailure("encryption_error", "age produced no output", False)
+
+
+def subject_outputs(item, repo_path, out, age_recipient):
+    """Verify V2 hashes, then write sealed pre+post subject files.
+
+    All entries are verified before any subject file is written.  Only
+    pass/fail booleans and ciphertext hashes leave this function: no
+    recomputed/expected hash values, no post-entry counts or values."""
+    started = time.time()
+    try:
+        records = extract_repo(repo_path)
+    except subprocess.TimeoutExpired:
+        raise RunFailure("timeout", "frozen extractor timed out")
+    except Exception as exc:
+        raise RunFailure("extract_error", f"frozen extractor: {exc}")
+    extract_secs = round(time.time() - started, 2)
+    checks, prepared = [], []
+    for entry in item["entries"]:
+        anchor, entry_ym = entry["anchor_id"], entry["entry_ym"]
+        pre_months = month_set(add_months(entry_ym, -24),
+                               add_months(entry_ym, -1))
+        post_months = month_set(entry_ym, add_months(entry_ym, 62))
+        pre_records = [r for r in records if r["month"] in pre_months]
+        post_records = [r for r in records if r["month"] in post_months]
+        pre_match = sha256_bytes(
+            canonical_csv_bytes(item, entry, pre_records)[0]) == \
+            entry["expected_pre_csv_sha256"]
+        post_match = sha256_bytes(
+            canonical_csv_bytes(item, entry, post_records)[0]) == \
+            entry["expected_post_plaintext_csv_sha256"]
+        checks.append({"anchor_id": anchor, "entry_ym": entry_ym,
+                       "role": entry.get("role", ""),
+                       "pre_hash_match": pre_match,
+                       "post_hash_match": post_match})
+        prepared.append((entry, pre_records, post_records))
+    if not all(c["pre_hash_match"] and c["post_hash_match"] for c in checks):
+        exc = RunFailure(
+            "v2_hash_mismatch",
+            "recomputed V2 canonical hash does not match the list "
+            "expectation for at least one entry; no subject files "
+            "written (pass/fail per entry in status)", retryable=False)
+        exc.subject_entries = checks
+        raise exc
+    manifest_entries = []
+    for (entry, pre_records, post_records), check in zip(prepared, checks):
+        anchor = entry["anchor_id"]
+        entry_out = dict(check)
+        for label, recs in (("pre", pre_records), ("post", post_records)):
+            folder = out / f"subjects_{label}"
+            folder.mkdir(parents=True, exist_ok=True)
+            encrypted = folder / f"{anchor}.csv.age"
+            _age_encrypt_bytes(
+                subject_csv_bytes(recs), encrypted, age_recipient,
+                out / f".subject_plain_{anchor}_{label}.csv")
+            entry_out[f"subjects_{label}_file"] = \
+                f"subjects_{label}/{encrypted.name}"
+            entry_out[f"subjects_{label}_file_sha256"] = \
+                sha256_file(encrypted)
+            entry_out[f"subjects_{label}_encrypted"] = True
+        manifest_entries.append(entry_out)
+    return manifest_entries, extract_secs
+
+
+def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
+    validate_subject_item(item)
+    if not AGE_RECIPIENT_RE.match(age_recipient or ""):
+        raise RunFailure("encryption_error",
+                         "valid age recipient required before cloning", False)
+    entries = item["entries"]
+    min_entry = min(e["entry_ym"] for e in entries)
+    max_entry = max(e["entry_ym"] for e in entries)
+    clone = out / "_clone"
+    status = {
+        "repo": item["repo"], "repo_key": item["repo_key"],
+        "mode": "subject_batch",
+        "state_in_list": item.get("state"),
+        "git_version": git_version(),
+        "rename_flags": RENAME_FLAGS,
+        "age_recipient_sha256": recipient_fingerprint(age_recipient),
+        "extraction_hash": extraction_hash(),
+        "recorded_head_sha": item["head_sha"],
+        "subjects_encrypted": True,
+        "plaintext_subjects_uploaded": False,
+        "union_window": [add_months(min_entry, -24),
+                         add_months(max_entry, 62)],
+    }
+    repo_path = clone
+    try:
+        if item.get("state") == "live":
+            _, meta = api_get(repo_api_url(item["repo"]), token)
+            if meta.get("id") != item["repo_key"]:
+                raise RunFailure(
+                    "id_mismatch",
+                    f"API id {meta.get('id')} != repo_key {item['repo_key']} "
+                    f"for {item['repo']} (current {meta.get('full_name')})",
+                    retryable=False)
+            current_repo = meta.get("full_name") or item["repo"]
+            status.update(current_repo=current_repo,
+                          github_size_kb=meta.get("size"),
+                          source_mode="github_recorded_head_sha")
+            info = head_sha_clone(current_repo, item["head_sha"], clone,
+                                  fetch_timeout)
+        elif item.get("state") in ("gone", "local_swh"):
+            status.update(
+                current_repo=item["repo"], github_size_kb=None,
+                source_mode="swh_vault_actions",
+                swh_origin=item.get("swh_origin"),
+                swh_snapshot=item.get("swh_snapshot"),
+                swh_branch=item.get("swh_branch"),
+                swh_head_revision=item.get("swh_head_revision"),
+                swh_last_snapshot_date=item.get("swh_last_snapshot_date"))
+            info = swh_clone(item, clone, fetch_timeout,
+                             require_cooked=bool(item.get("_require_cooked_swh")))
+            repo_path = info.pop("repo_path")
+            status.update(swh_download_bytes=info.pop("download_bytes"),
+                          swh_vault_posted_at=info.pop("vault_posted_at"),
+                          swh_vault_status=info.pop("vault_status"))
+        else:
+            raise RunFailure("config_error",
+                             f"bad state {item.get('state')!r}", False)
+        if info["head"] != item["head_sha"]:
+            raise RunFailure(
+                "head_sha_unavailable",
+                "fetched head != recorded head_sha; no subject files",
+                retryable=False)
+        status.update(fetch_secs=info["secs"], clone_bytes=info["bytes"],
+                      head_sha=info["head"],
+                      free_bytes_before_fetch=info["free_before"],
+                      fetch_mode=("recorded_head_sha_no_tags_full_history"
+                                  if status["source_mode"].startswith("github")
+                                  else "swh_vault_git_bare_tar"))
+        manifest_entries, extract_secs = subject_outputs(
+            item, repo_path, out, age_recipient)
+        status["extract_secs"] = extract_secs
+        status["entries"] = manifest_entries
+        status["v2_hashes_match"] = True
+    except RunFailure as exc:
+        if getattr(exc, "subject_entries", None):
+            status["entries"] = exc.subject_entries
+            status["v2_hashes_match"] = False
+            exc.subject_status = status
+        raise
+    finally:
+        if clone.exists():
+            shutil.rmtree(clone, ignore_errors=True)
+        tar_path = out / "_swh_vault.tar"
+        if tar_path.exists():
+            tar_path.unlink()
+        for plain in out.glob(".subject_plain_*.csv"):
+            plain.unlink()
+    status["clone_deleted"] = not clone.exists()
+    return status
+
+
 def write_checksums(out):
     lines = []
     for path in sorted(p for p in out.rglob("*") if p.is_file()):
@@ -751,10 +1051,16 @@ def main():
                         help="batch: download only already-cooked SWH vaults")
     parser.add_argument("--local-reference", action="store_true",
                         help="local only: hash-only post comparison, no plaintext written")
+    parser.add_argument("--subject-batch", action="store_true",
+                        help="subject-only pass: recorded head_sha, V2 hash "
+                             "check, pre+post subjects age-encrypted")
     args = parser.parse_args()
     item = json.loads(args.item_json)
     if args.require_cooked_swh:
         item["_require_cooked_swh"] = True
+    if args.subject_batch and args.local_reference:
+        parser.error("--subject-batch has no local-reference variant; "
+                     "subjects are always age-encrypted")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -769,6 +1075,10 @@ def main():
         "started_at": utcnow(), "clone_deleted": True,
         "post_encrypted": not args.local_reference,
     }
+    if args.subject_batch:
+        status.update(mode="subject_batch", subjects_encrypted=True,
+                      plaintext_subjects_uploaded=False,
+                      recorded_head_sha=item.get("head_sha"))
     # SWH vault rules are time-based (48h window, retry once after 24h):
     # one attempt per dispatch, never an immediate in-job retry.
     last_error = None
@@ -808,14 +1118,21 @@ def main():
     for attempt in range(1, attempts + 1):
         status["attempts"] = attempt
         try:
-            result = attempt_once(item, out, token, args.age_recipient,
-                                  args.local_reference, args.fetch_timeout)
+            if args.subject_batch:
+                result = subject_attempt_once(item, out, token,
+                                              args.age_recipient,
+                                              args.fetch_timeout)
+            else:
+                result = attempt_once(item, out, token, args.age_recipient,
+                                      args.local_reference, args.fetch_timeout)
             status.update(result)
             status.update(state="success", reason="", error="")
             last_error = None
             break
         except RunFailure as exc:
             last_error = exc
+            if getattr(exc, "subject_status", None):
+                status.update(exc.subject_status)
             status.update(reason=exc.reason, error=str(exc)[:1000],
                           partial_clone_bytes=getattr(exc, "partial_bytes", None),
                           fetch_secs=getattr(exc, "secs", status.get("fetch_secs")))
@@ -836,6 +1153,9 @@ def main():
             tar_path = out / "_swh_vault.tar"
             if tar_path.exists():
                 tar_path.unlink()
+            for plain in list(out.glob(".subject_plain_*.csv")) + \
+                    list(out.glob(".post_plain_*.csv")):
+                plain.unlink()
             status["clone_deleted"] = not clone.exists()
     status["local_reference_hash_only"] = bool(args.local_reference)
     status["finished_at"] = utcnow()
@@ -850,10 +1170,24 @@ def main():
          "encrypted: temporary plaintext deleted immediately after age "
          "encryption; only .age file retained"),
     ]
-    for e in status.get("entries", []):
-        log_lines.append(
-            f"anchor={e['anchor_id']} post_plaintext_csv_sha256="
-            f"{e['post_plaintext_csv_sha256']} post_file={e['post_file']}")
+    if args.subject_batch:
+        log_lines[1] = "plaintext_subjects_written_to_artifact=false"
+        log_lines[2] = ("sealed: pre and post subject CSVs age-encrypted; "
+                        "temporary plaintext deleted immediately after "
+                        "encryption; only .age files retained; V2 hash "
+                        "check recorded as pass/fail only")
+        for e in status.get("entries", []):
+            log_lines.append(
+                f"anchor={e['anchor_id']} "
+                f"pre_hash_match={e.get('pre_hash_match')} "
+                f"post_hash_match={e.get('post_hash_match')} "
+                f"subjects_pre_file={e.get('subjects_pre_file')} "
+                f"subjects_post_file={e.get('subjects_post_file')}")
+    else:
+        for e in status.get("entries", []):
+            log_lines.append(
+                f"anchor={e['anchor_id']} post_plaintext_csv_sha256="
+                f"{e['post_plaintext_csv_sha256']} post_file={e['post_file']}")
     (out / "post_plaintext_deletion.log").write_text("\n".join(log_lines) + "\n")
     (out / "status.json").write_text(json.dumps(status, indent=2, sort_keys=True) + "\n")
     (out / "manifest.json").write_text(json.dumps({
@@ -869,6 +1203,13 @@ def main():
         "swh_snapshot": status.get("swh_snapshot"),
         "swh_last_snapshot_date": status.get("swh_last_snapshot_date"),
         "entries": status.get("entries", []),
+        **({"mode": "subject_batch",
+            "recorded_head_sha": status.get("recorded_head_sha"),
+            "v2_hashes_match": status.get("v2_hashes_match"),
+            "subjects_encrypted": True,
+            "plaintext_subjects_uploaded": False,
+            "clone_deleted": status.get("clone_deleted")}
+           if args.subject_batch else {}),
     }, indent=2, sort_keys=True) + "\n")
     write_checksums(out)
     print(json.dumps({k: status.get(k) for k in

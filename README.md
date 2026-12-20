@@ -57,3 +57,41 @@ vault jobs run once per dispatch (48h window, no swaps). Failures keep
 a per-repo status artifact and are never substituted.
 `post_plaintext_deletion.log` records post-entry plaintext handling by
 hash only.
+
+## Subject-only pass (approved 20 Dec 2026)
+
+`subject_batch` mode re-fetches each repo at its recorded `head_sha`
+exactly (never current HEAD; gone repos via the same SWH vault, with
+`head_sha` equal to `swh_head_revision`), recomputes the V2 canonical
+pre/post CSV hashes in-job, and compares them with the expected hashes
+in the list. Only pass/fail booleans are recorded — no hash values, no
+post-entry counts. On a full match it writes per-entry
+`subjects_pre/<anchor>.csv.age` and `subjects_post/<anchor>.csv.age`
+(columns `sha,month,subject`, subject truncated to 150 chars, author
+window entry-24..entry+62, non-merge), BOTH age-encrypted; no plaintext
+subject is uploaded, and the clone and temporary plaintext are deleted.
+A hash mismatch fails the repo (`v2_hash_mismatch`) with no subject
+files; an unfetchable recorded head fails as `head_sha_unavailable`
+with no fallback. Disk failures are physical only (`too_big_disk`);
+there are no size skips.
+
+Subject list item (one JSON object per line, same base fields as the
+batch list plus):
+
+```json
+{"repo_key": 123, "repo": "owner/name", "state": "live",
+ "head_sha": "<recorded head, 40 lowercase hex>",
+ "entries": [{"anchor_id": "a001", "entry_ym": "2020-06",
+              "role": "control",
+              "expected_pre_csv_sha256": "<original manifest pre_csv_sha256>",
+              "expected_post_plaintext_csv_sha256": "<original manifest post_plaintext_csv_sha256>"}]}
+```
+
+Gone items additionally carry the usual `swh_*` fields. Dispatch:
+`mode=subject_batch`, `list_path` = committed subject list,
+`list_sha256` = its exact SHA-256, `subject_approved=true`,
+`age_recipient` blank (the `AGE_RECIPIENT` repository variable, an
+`age1pq...` recipient, is used; an explicit recipient is rejected),
+`batch_offset`/`batch_limit` as for batch (limit at most 256).
+Artifacts are named `subject-repo-<repo_key>-<list_sha256>` and
+`subject-swh-repo-<repo_key>-<list_sha256>`.
