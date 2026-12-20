@@ -147,7 +147,7 @@ jobs:
           AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
         run: |
           set -euo pipefail
-          curl -fsSL -o "/tmp/$AGE_TARBALL" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "/tmp/$AGE_TARBALL" \
             "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_TARBALL"
           echo "$AGE_SHA256  /tmp/$AGE_TARBALL" | sha256sum --check --strict
           tar -xzf "/tmp/$AGE_TARBALL" -C /tmp
@@ -239,7 +239,7 @@ jobs:
           AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
         run: |
           set -euo pipefail
-          curl -fsSL -o "/tmp/$AGE_TARBALL" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "/tmp/$AGE_TARBALL" \
             "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_TARBALL"
           echo "$AGE_SHA256  /tmp/$AGE_TARBALL" | sha256sum --check --strict
           tar -xzf "/tmp/$AGE_TARBALL" -C /tmp
@@ -286,4 +286,5 @@ jobs:
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true
           exit 1
+
 
