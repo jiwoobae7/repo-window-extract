@@ -196,7 +196,7 @@ jobs:
 
   extract_swh:
     needs: prepare
-    if: ${{ inputs.mode != 'swh_prepare' && needs.prepare.outputs.batch_swh_count != '0' }}
+    if: ${{ needs.prepare.outputs.batch_swh_count != '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -286,5 +286,8 @@ jobs:
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true
           exit 1
+
+
+
 
 
