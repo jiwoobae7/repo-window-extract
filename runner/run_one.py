@@ -19,6 +19,17 @@ disk/file-size failure is recorded as too_big_disk.  Local reference
 mode (hash-only, no post-entry plaintext written) exists for tests and
 reference comparison only; it is never a batch substitute.
 
+Metadata pass (--metadata-batch, Appendix AF adopted 25 Dec 2026):
+fetch the recorded head_sha exactly (live) or the recorded SWH
+snapshot/head revision from an already-cooked vault only (gone; no
+new vault cook POST is authorised by this mode), then emit, per
+entry, only pre-entry metadata: first non-merge commit month before
+entry (age), mapped-language changed-file occurrences by month over
+entry-24..entry-1, and frozen non-software changed-file counts by
+month over the same window. No commit rows, subjects, paths, or
+post-entry values are written. Unknown first-commit month stays
+null and is listed downstream as ineligible, never guessed.
+
 Subject-only pass (--subject-batch, approved 20 Dec 2026): fetch the
 recorded head_sha exactly (never current HEAD; gone repos via the same
 SWH vault, whose head revision must equal head_sha), recompute the V2
@@ -365,6 +376,15 @@ def swh_clone(item, dest, fetch_timeout, require_cooked=False):
     posted_at = None
     try:
         code, headers, info = _swh_http(vault_url)
+        if require_cooked and info.get("status") != "done":
+            # Cooked-only means exactly that: no POST, no polling for a
+            # cook this job did not authorise. (This also fixes the
+            # prior ignored require_cooked flag.)
+            raise RunFailure(
+                "swh_vault_not_cooked",
+                f"SWH vault status {info.get('status')!r}; "
+                "cooked-only mode does not POST a new cook",
+                retryable=False)
         if code == 404 or info.get("status") is None:
             code, headers, info = _swh_http(vault_url, method="POST")
             posted_at = utcnow()
@@ -541,6 +561,229 @@ def nonsoftware_aggregates(clone, entries):
                     "remove_nonsoftware" if nc >= 0.80 and src < 0.05 else "keep")
         del data["counts"], data["counts_excl_root"]
     return result
+
+
+# Frozen Appendix AF language map, 2026-12-25. Changed-file occurrences
+# only. Ambiguous extensions are excluded from numerator and denominator
+# and counted separately; unmapped paths are also counted separately.
+# This map is part of the metadata-pass code hash and must not change
+# after dispatch without a dated decision and a new list/code hash.
+LANGUAGE_EXT = {
+    "py": "Python", "pyi": "Python",
+    "js": "JavaScript", "mjs": "JavaScript", "cjs": "JavaScript",
+    "jsx": "JavaScript", "ts": "TypeScript", "tsx": "TypeScript",
+    "java": "Java", "kt": "Kotlin", "kts": "Kotlin",
+    "scala": "Scala", "groovy": "Groovy", "go": "Go", "rs": "Rust",
+    "c": "C", "cc": "C++", "cpp": "C++", "cxx": "C++",
+    "hpp": "C++", "hh": "C++", "cs": "C#", "rb": "Ruby",
+    "php": "PHP", "swift": "Swift", "mm": "Objective-C++",
+    "sh": "Shell", "bash": "Shell", "zsh": "Shell", "pm": "Perl",
+    "r": "R", "jl": "Julia", "lua": "Lua", "hs": "Haskell",
+    "ml": "OCaml", "clj": "Clojure", "cljs": "Clojure",
+    "ex": "Elixir", "exs": "Elixir", "erl": "Erlang", "hrl": "Erlang",
+    "fs": "F#", "fsx": "F#", "vb": "Visual Basic", "d": "D",
+    "nim": "Nim", "zig": "Zig", "sv": "SystemVerilog",
+    "proto": "Protocol Buffers", "thrift": "Thrift", "sql": "SQL",
+    "vue": "Vue", "svelte": "Svelte", "asm": "Assembly",
+    "s": "Assembly", "f": "Fortran", "f90": "Fortran",
+    "f95": "Fortran", "for": "Fortran", "pas": "Pascal",
+    "ada": "Ada", "dart": "Dart", "sol": "Solidity",
+    "move": "Move", "cairo": "Cairo",
+}
+AMBIGUOUS_LANGUAGE_EXT = {"h", "m", "pl", "v", "ipynb"}
+LANGUAGE_FILENAME = {
+    "Dockerfile": "Dockerfile", "Makefile": "Makefile",
+    "CMakeLists.txt": "CMake", "BUILD": "Bazel", "WORKSPACE": "Bazel",
+    "Rakefile": "Ruby", "Gemfile": "Ruby",
+}
+METADATA_LANGUAGE_MAP_VERSION = "af_language_map_2026-12-25_v1"
+
+
+def language_for_path(path):
+    """Return (language_or_None, class) where class is mapped,
+    ambiguous, or unmapped. Path parsing intentionally matches the
+    frozen non-software stream."""
+    p = path.strip().strip('"')
+    name = p.rsplit("/", 1)[-1]
+    if name in LANGUAGE_FILENAME:
+        return LANGUAGE_FILENAME[name], "mapped"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name[1:] else ""
+    if ext in LANGUAGE_EXT:
+        return LANGUAGE_EXT[ext], "mapped"
+    if ext in AMBIGUOUS_LANGUAGE_EXT:
+        return None, "ambiguous"
+    return None, "unmapped"
+
+
+def _month_index(ym):
+    return int(ym[:4]) * 12 + int(ym[5:7])
+
+
+def _nonsoftware_verdict(counts):
+    total = sum(counts.values())
+    if total == 0:
+        return "indeterminate_no_changed_files", None, None
+    nc = counts["noncode"] / total
+    src = counts["source"] / total
+    return ("remove_nonsoftware" if nc >= 0.80 and src < 0.05 else "keep",
+            round(nc, 6), round(src, 6))
+
+
+def metadata_aggregates(clone, entries):
+    """Appendix AF pre-entry metadata per entry.
+
+    One full-history non-merge git-log stream at the recorded head.
+    Outputs are functions only of author months before each entry:
+    first non-merge month before entry; language and non-software
+    changed-file counts in entry-24..entry-1. Root commits count,
+    with excl-root non-software counts alongside, matching the frozen
+    extraction aggregate. If an entry carries expected_nonsoftware
+    counts/verdict from its extraction summary, the recomputed main
+    aggregate must reproduce them exactly or the repo fails.
+    """
+    result = {}
+    windows = {}
+    for entry in entries:
+        anchor = entry["anchor_id"]
+        windows[anchor] = month_set(add_months(entry["entry_ym"], -24),
+                                    add_months(entry["entry_ym"], -1))
+        result[anchor] = {
+            "anchor_id": anchor,
+            "entry_ym": entry["entry_ym"],
+            "role": entry.get("role", ""),
+            "first_nonmerge_commit_month_preentry": None,
+            "age_months_at_entry": None,
+            "pre_commits_24m": 0,
+            "pre_root_commits_24m": 0,
+            "commit_months_24m": [],
+            "language_counts_by_month": {},
+            "language_ambiguous_by_month": {},
+            "language_unmapped_by_month": {},
+            "nonsoftware_counts_by_month": {},
+            "nonsoftware_counts_excl_root_by_month": {},
+        }
+    fmt = "COMMIT%x09%H%x09%ad%x09%P"
+    args = ["git", "--no-optional-locks", "-c", "core.fsmonitor=",
+            "-c", "core.pager=cat", "-c", "diff.external=",
+            "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+            "-c", "diff.renameLimit=1000",
+            "-C", str(clone), "log", "--no-merges", "--root",
+            f"--format={fmt}", "--date=format:%Y-%m", "--raw", "-M50%",
+            "HEAD"]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            errors="replace", env=GIT_ENV)
+    active, is_root, active_month = [], False, ""
+    try:
+        for line in proc.stdout:
+            if line.startswith("COMMIT\t"):
+                parts = line.rstrip("\n").split("\t")
+                month = parts[2] if len(parts) > 2 else ""
+                is_root = len(parts) >= 4 and parts[3].strip() == ""
+                active, active_month = [], month
+                if not ENTRY_RE.match(month):
+                    continue
+                for entry in entries:
+                    anchor = entry["anchor_id"]
+                    if month < entry["entry_ym"]:
+                        first = result[anchor][
+                            "first_nonmerge_commit_month_preentry"]
+                        if first is None or month < first:
+                            result[anchor][
+                                "first_nonmerge_commit_month_preentry"] = month
+                    if month in windows[anchor]:
+                        active.append(anchor)
+                        result[anchor]["pre_commits_24m"] += 1
+                        if month not in result[anchor]["commit_months_24m"]:
+                            result[anchor]["commit_months_24m"].append(month)
+                        result[anchor]["pre_root_commits_24m"] += int(is_root)
+            elif active and line.startswith(":"):
+                path = line.rstrip("\n").split("\t")[-1]
+                if " => " in path:
+                    path = path.split(" => ")[-1].strip("{}")
+                cls = classify_path(path)
+                language, language_class = language_for_path(path)
+                for anchor in active:
+                    data = result[anchor]
+                    ns = data["nonsoftware_counts_by_month"].setdefault(
+                        active_month,
+                        {"noncode": 0, "source": 0, "other": 0})
+                    ns[cls] += 1
+                    if not is_root:
+                        nsx = data[
+                            "nonsoftware_counts_excl_root_by_month"].setdefault(
+                                active_month,
+                                {"noncode": 0, "source": 0, "other": 0})
+                        nsx[cls] += 1
+                    if language_class == "mapped":
+                        by_lang = data["language_counts_by_month"].setdefault(
+                            active_month, {})
+                        by_lang[language] = by_lang.get(language, 0) + 1
+                    elif language_class == "ambiguous":
+                        d = data["language_ambiguous_by_month"]
+                        d[active_month] = d.get(active_month, 0) + 1
+                    else:
+                        d = data["language_unmapped_by_month"]
+                        d[active_month] = d.get(active_month, 0) + 1
+        stderr = proc.stderr.read()
+        proc.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RunFailure("timeout", "metadata git log timed out")
+    if proc.returncode != 0:
+        raise RunFailure("extract_error",
+                         f"metadata git log: {stderr[-500:]}")
+    for entry in entries:
+        anchor = entry["anchor_id"]
+        data = result[anchor]
+        first = data["first_nonmerge_commit_month_preentry"]
+        if first is not None:
+            data["age_months_at_entry"] = (
+                _month_index(entry["entry_ym"]) - _month_index(first))
+        data["commit_months_24m"] = sorted(data["commit_months_24m"])
+        for field in ("language_counts_by_month",
+                      "language_ambiguous_by_month",
+                      "language_unmapped_by_month",
+                      "nonsoftware_counts_by_month",
+                      "nonsoftware_counts_excl_root_by_month"):
+            data[field] = {m: data[field][m] for m in sorted(data[field])}
+        for suffix, field in (
+                ("", "nonsoftware_counts_by_month"),
+                ("_excl_root", "nonsoftware_counts_excl_root_by_month")):
+            counts = {"noncode": 0, "source": 0, "other": 0}
+            for month_counts in data[field].values():
+                for cls in counts:
+                    counts[cls] += month_counts.get(cls, 0)
+            verdict, nc_share, src_share = _nonsoftware_verdict(counts)
+            data[f"nonsoftware_main_counts{suffix}"] = counts
+            data[f"nonsoftware_main_changed_files{suffix}"] = sum(
+                counts.values())
+            data[f"nonsoftware_main_noncode_share{suffix}"] = nc_share
+            data[f"nonsoftware_main_source_share{suffix}"] = src_share
+            data[f"nonsoftware_main_verdict{suffix}"] = verdict
+        expected = entry.get("expected_nonsoftware")
+        if expected is not None:
+            got = {
+                "counts": data["nonsoftware_main_counts"],
+                "counts_excl_root": data[
+                    "nonsoftware_main_counts_excl_root"],
+                "verdict": data["nonsoftware_main_verdict"],
+                "verdict_excl_root": data[
+                    "nonsoftware_main_verdict_excl_root"],
+                "pre_commits": data["pre_commits_24m"],
+                "pre_root_commits": data["pre_root_commits_24m"],
+            }
+            if got != expected:
+                raise RunFailure(
+                    "nonsoftware_mismatch",
+                    f"entry {anchor}: metadata main non-software "
+                    f"aggregate does not reproduce extraction summary; "
+                    f"got {got!r}, expected {expected!r}",
+                    retryable=False)
+            data["nonsoftware_main_reproduces_extraction"] = True
+        else:
+            data["nonsoftware_main_reproduces_extraction"] = None
+    return [result[entry["anchor_id"]] for entry in entries]
 
 
 def canonical_csv_bytes(item, entry, records, normalize_extraction=None):
@@ -1027,6 +1270,130 @@ def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
     return status
 
 
+def validate_metadata_item(item):
+    """Metadata list item: recorded head_sha required both sides.
+    Gone items must name the recorded SWH snapshot/head revision and
+    must not carry a vault-retry approval: this mode downloads only
+    an already-cooked vault and never POSTs a new cook."""
+    validate_item(item)
+    head_sha = str(item.get("head_sha") or "")
+    if not HEX40_RE.match(head_sha):
+        raise RunFailure("config_error",
+                         "metadata item requires recorded head_sha "
+                         "(40 hex)", False)
+    if item.get("state") in ("gone", "local_swh"):
+        if str(item.get("swh_head_revision") or "") != head_sha:
+            raise RunFailure(
+                "config_error",
+                "gone metadata head_sha must equal swh_head_revision",
+                False)
+        if item.get("swh_vault_retry_approved") is True:
+            raise RunFailure(
+                "config_error",
+                "metadata mode does not authorise a new SWH vault "
+                "cook; remove swh_vault_retry_approved", False)
+
+
+def metadata_attempt_once(item, out, token, fetch_timeout):
+    validate_metadata_item(item)
+    entries = item["entries"]
+    min_entry = min(e["entry_ym"] for e in entries)
+    clone = out / "_clone"
+    status = {
+        "repo": item["repo"], "repo_key": item["repo_key"],
+        "mode": "metadata_batch",
+        "state_in_list": item.get("state"),
+        "git_version": git_version(),
+        "rename_flags": RENAME_FLAGS,
+        "extraction_hash": extraction_hash(),
+        "recorded_head_sha": item["head_sha"],
+        "language_map_version": METADATA_LANGUAGE_MAP_VERSION,
+        "pre_entry_only": True,
+        "post_entry_values_written": False,
+        "union_pre_window": [add_months(min_entry, -24),
+                             add_months(max(e["entry_ym"]
+                                            for e in entries), -1)],
+    }
+    repo_path = clone
+    try:
+        if item.get("state") == "live":
+            _, meta = api_get(repo_api_url(item["repo"]), token)
+            if meta.get("id") != item["repo_key"]:
+                raise RunFailure(
+                    "id_mismatch",
+                    f"API id {meta.get('id')} != repo_key "
+                    f"{item['repo_key']} for {item['repo']} "
+                    f"(current {meta.get('full_name')})",
+                    retryable=False)
+            current_repo = meta.get("full_name") or item["repo"]
+            status.update(current_repo=current_repo,
+                          github_size_kb=meta.get("size"),
+                          source_mode="github_recorded_head_sha")
+            info = head_sha_clone(current_repo, item["head_sha"], clone,
+                                  fetch_timeout)
+        elif item.get("state") in ("gone", "local_swh"):
+            status.update(
+                current_repo=item["repo"], github_size_kb=None,
+                source_mode="swh_vault_actions_cooked_only",
+                swh_origin=item.get("swh_origin"),
+                swh_snapshot=item.get("swh_snapshot"),
+                swh_branch=item.get("swh_branch"),
+                swh_head_revision=item.get("swh_head_revision"),
+                swh_last_snapshot_date=item.get(
+                    "swh_last_snapshot_date"))
+            # Cooked-only is forced here, not left to workflow flags:
+            # metadata mode never POSTs a new vault cook.
+            info = swh_clone(item, clone, fetch_timeout,
+                             require_cooked=True)
+            repo_path = info.pop("repo_path")
+            status.update(swh_download_bytes=info.pop("download_bytes"),
+                          swh_vault_posted_at=info.pop(
+                              "vault_posted_at"),
+                          swh_vault_status=info.pop("vault_status"))
+        else:
+            raise RunFailure("config_error",
+                             f"bad state {item.get('state')!r}", False)
+        if info["head"] != item["head_sha"]:
+            raise RunFailure(
+                "head_sha_unavailable",
+                "fetched head != recorded head_sha; no metadata file",
+                retryable=False)
+        status.update(fetch_secs=info["secs"], clone_bytes=info["bytes"],
+                      head_sha=info["head"],
+                      free_bytes_before_fetch=info["free_before"],
+                      fetch_mode=("recorded_head_sha_no_tags_full_history"
+                                  if status["source_mode"].startswith(
+                                      "github")
+                                  else "swh_vault_git_bare_tar"))
+        started = time.time()
+        metadata_entries = metadata_aggregates(repo_path, entries)
+        status["metadata_secs"] = round(time.time() - started, 2)
+        payload = {
+            "repo": item["repo"], "repo_key": item["repo_key"],
+            "state_in_list": item.get("state"),
+            "recorded_head_sha": item["head_sha"],
+            "head_sha": info["head"],
+            "language_map_version": METADATA_LANGUAGE_MAP_VERSION,
+            "rename_flags": RENAME_FLAGS,
+            "pre_entry_only": True,
+            "entries": metadata_entries,
+        }
+        metadata_path = out / "metadata.json"
+        metadata_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        status["metadata_file"] = "metadata.json"
+        status["metadata_file_sha256"] = sha256_file(metadata_path)
+        status["entries"] = metadata_entries
+    finally:
+        if clone.exists():
+            shutil.rmtree(clone, ignore_errors=True)
+        tar_path = out / "_swh_vault.tar"
+        if tar_path.exists():
+            tar_path.unlink()
+    status["clone_deleted"] = not clone.exists()
+    return status
+
+
 def write_checksums(out):
     lines = []
     for path in sorted(p for p in out.rglob("*") if p.is_file()):
@@ -1054,6 +1421,10 @@ def main():
     parser.add_argument("--subject-batch", action="store_true",
                         help="subject-only pass: recorded head_sha, V2 hash "
                              "check, pre+post subjects age-encrypted")
+    parser.add_argument("--metadata-batch", action="store_true",
+                        help="Appendix AF metadata pass: recorded head_sha, "
+                             "pre-entry age/language/non-software only; "
+                             "SWH cooked-vault download only, no new cook")
     args = parser.parse_args()
     item = json.loads(args.item_json)
     if args.require_cooked_swh:
@@ -1061,6 +1432,11 @@ def main():
     if args.subject_batch and args.local_reference:
         parser.error("--subject-batch has no local-reference variant; "
                      "subjects are always age-encrypted")
+    if args.metadata_batch and (args.subject_batch or args.local_reference
+                                or args.swh_prepare_only):
+        parser.error("--metadata-batch cannot combine with "
+                     "--subject-batch, --local-reference, or "
+                     "--swh-prepare-only")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -1079,6 +1455,13 @@ def main():
         status.update(mode="subject_batch", subjects_encrypted=True,
                       plaintext_subjects_uploaded=False,
                       recorded_head_sha=item.get("head_sha"))
+    if args.metadata_batch:
+        status.update(mode="metadata_batch", pre_entry_only=True,
+                      post_entry_values_written=False,
+                      recorded_head_sha=item.get("head_sha"),
+                      language_map_version=METADATA_LANGUAGE_MAP_VERSION,
+                      age_recipient_sha256=None,
+                      post_encrypted=False)
     # SWH vault rules are time-based (48h window, retry once after 24h):
     # one attempt per dispatch, never an immediate in-job retry.
     last_error = None
@@ -1118,7 +1501,10 @@ def main():
     for attempt in range(1, attempts + 1):
         status["attempts"] = attempt
         try:
-            if args.subject_batch:
+            if args.metadata_batch:
+                result = metadata_attempt_once(item, out, token,
+                                               args.fetch_timeout)
+            elif args.subject_batch:
                 result = subject_attempt_once(item, out, token,
                                               args.age_recipient,
                                               args.fetch_timeout)
@@ -1170,7 +1556,18 @@ def main():
          "encrypted: temporary plaintext deleted immediately after age "
          "encryption; only .age file retained"),
     ]
-    if args.subject_batch:
+    if args.metadata_batch:
+        log_lines[1] = "post_entry_values_written_to_artifact=false"
+        log_lines[2] = ("metadata: pre-entry age/language/non-software "
+                        "aggregates only; no commit rows, subjects, "
+                        "paths, or post-entry values written")
+        for e in status.get("entries", []):
+            log_lines.append(
+                f"anchor={e['anchor_id']} "
+                f"first_nonmerge_commit_month_preentry="
+                f"{e.get('first_nonmerge_commit_month_preentry')} "
+                f"age_months_at_entry={e.get('age_months_at_entry')}")
+    elif args.subject_batch:
         log_lines[1] = "plaintext_subjects_written_to_artifact=false"
         log_lines[2] = ("sealed: pre and post subject CSVs age-encrypted; "
                         "temporary plaintext deleted immediately after "
@@ -1203,6 +1600,16 @@ def main():
         "swh_snapshot": status.get("swh_snapshot"),
         "swh_last_snapshot_date": status.get("swh_last_snapshot_date"),
         "entries": status.get("entries", []),
+        **({"mode": "metadata_batch",
+            "recorded_head_sha": status.get("recorded_head_sha"),
+            "language_map_version": status.get("language_map_version"),
+            "pre_entry_only": True,
+            "post_entry_values_written": False,
+            "metadata_file": status.get("metadata_file"),
+            "metadata_file_sha256": status.get(
+                "metadata_file_sha256"),
+            "clone_deleted": status.get("clone_deleted")}
+           if args.metadata_batch else {}),
         **({"mode": "subject_batch",
             "recorded_head_sha": status.get("recorded_head_sha"),
             "v2_hashes_match": status.get("v2_hashes_match"),

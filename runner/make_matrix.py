@@ -20,7 +20,7 @@ def fail(message):
     raise SystemExit(2)
 
 
-def load_list(path, subject=False):
+def load_list(path, subject=False, metadata=False):
     raw = Path(path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     items = []
@@ -49,6 +49,22 @@ def load_list(path, subject=False):
         entries = item.get("entries")
         if not entries:
             fail(f"{path}:{lineno}: entries must be non-empty")
+        if metadata:
+            # Appendix AF metadata pass (25 Dec 2026): recorded
+            # head_sha fetched exactly; gone repos use the recorded
+            # SWH snapshot/head revision and an already-cooked vault
+            # only. A vault-retry approval must not ride along, or
+            # the runner could be read as authorising a new cook.
+            if not HEX40_RE.match(str(item.get("head_sha") or "")):
+                fail(f"{path}:{lineno}: metadata item requires head_sha "
+                     "(40 lowercase hex)")
+            if item.get("state") in ("gone", "local_swh"):
+                if str(item.get("swh_head_revision") or "") != item["head_sha"]:
+                    fail(f"{path}:{lineno}: gone metadata head_sha must "
+                         "equal swh_head_revision")
+                if item.get("swh_vault_retry_approved") is True:
+                    fail(f"{path}:{lineno}: metadata mode does not "
+                         "authorise a new SWH vault cook")
         if subject:
             # Subject-only pass (20 Dec 2026): recorded head_sha fetched
             # exactly; per-entry expected V2 canonical hashes checked
@@ -68,6 +84,21 @@ def load_list(path, subject=False):
             if not re.match(r"^[A-Za-z0-9_.-]+$", anchor) or anchor in anchors:
                 fail(f"{path}:{lineno}: bad/duplicate anchor_id")
             anchors.add(anchor)
+            if metadata and "expected_nonsoftware" in entry:
+                exp = entry["expected_nonsoftware"]
+                if not isinstance(exp, dict) or set(exp) != {
+                        "counts", "counts_excl_root", "verdict",
+                        "verdict_excl_root", "pre_commits",
+                        "pre_root_commits"}:
+                    fail(f"{path}:{lineno}: entry {anchor} "
+                         "expected_nonsoftware has wrong shape")
+                for field in ("counts", "counts_excl_root"):
+                    if not isinstance(exp[field], dict) or set(exp[field]) != {
+                            "noncode", "source", "other"} or not all(
+                                isinstance(v, int) and v >= 0
+                                for v in exp[field].values()):
+                        fail(f"{path}:{lineno}: entry {anchor} "
+                             f"expected_nonsoftware.{field} has wrong shape")
             if subject:
                 for field in ("expected_pre_csv_sha256",
                               "expected_post_plaintext_csv_sha256"):
@@ -85,7 +116,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode",
                         choices=("pilot", "batch", "swh_prepare",
-                                 "subject_batch"),
+                                 "subject_batch", "metadata_batch"),
                         required=True)
     parser.add_argument("--list", required=True)
     parser.add_argument("--expected-sha256", default="")
@@ -96,11 +127,15 @@ def main():
     parser.add_argument("--subject-approved", action="store_true",
                         help="subject_batch only: Jiwoo approved the "
                              "subject-only pass")
+    parser.add_argument("--metadata-approved", action="store_true",
+                        help="metadata_batch only: Appendix AF metadata "
+                             "pass approved (LOG 2026-12-25)")
     args = parser.parse_args()
 
     if args.offset < 0 or not (1 <= args.limit <= 256):
         fail("offset must be >=0 and limit must be 1..256")
-    items, digest = load_list(args.list, subject=args.mode == "subject_batch")
+    items, digest = load_list(args.list, subject=args.mode == "subject_batch",
+                             metadata=args.mode == "metadata_batch")
     if args.expected_sha256 and args.expected_sha256.lower() != digest:
         fail(f"list SHA-256 mismatch: {digest} != {args.expected_sha256}")
     if args.mode == "pilot":
@@ -110,12 +145,12 @@ def main():
             fail("pilot mode is capped at 10 repos")
     else:
         if not args.expected_sha256:
-            fail("batch/swh_prepare/subject_batch mode requires "
-                 "--expected-sha256")
+            fail("batch/swh_prepare/subject_batch/metadata_batch mode "
+                 "requires --expected-sha256")
         if Path(args.list).as_posix() in ("repos/pilot.jsonl",
                                           "repos/repilot.jsonl"):
-            fail("batch/swh_prepare/subject_batch mode may not use a "
-                 "pilot list")
+            fail("batch/swh_prepare/subject_batch/metadata_batch mode "
+                 "may not use a pilot list")
         if args.mode == "batch":
             if not args.repilot_passed:
                 fail("batch blocked: re-pilot not passed/approved")
@@ -123,6 +158,9 @@ def main():
                 fail("batch blocked: k/minimum not approved")
         if args.mode == "subject_batch" and not args.subject_approved:
             fail("subject_batch blocked: subject-only pass not approved")
+        if args.mode == "metadata_batch" and not args.metadata_approved:
+            fail("metadata_batch blocked: Appendix AF metadata pass "
+                 "not approved")
 
     # All states run on Actions, gone/SWH included (18 Dec 2026).
     live = [item for item in items if item["state"] == "live"]
