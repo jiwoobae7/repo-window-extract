@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pilot, swh_prepare, batch, or subject_batch (locked list)"
+        description: "pilot, swh_prepare, batch, subject_batch, or metadata_batch (locked list)"
         required: true
         type: choice
-        options: [pilot, swh_prepare, batch, subject_batch]
+        options: [pilot, swh_prepare, batch, subject_batch, metadata_batch]
         default: pilot
       list_path:
         description: "JSONL list path in this repository"
@@ -15,7 +15,7 @@ on:
         type: string
         default: repos/repilot.jsonl
       list_sha256:
-        description: "Expected SHA-256 of the locked list (required for batch/subject_batch)"
+        description: "Expected SHA-256 of the locked list (required for batch/subject_batch/metadata_batch)"
         required: false
         type: string
         default: ""
@@ -30,7 +30,7 @@ on:
         type: number
         default: 10
       age_recipient:
-        description: "pilot only; batch/subject_batch must leave blank to use AGE_RECIPIENT variable"
+        description: "pilot only; batch/subject_batch leave blank for AGE_RECIPIENT variable; metadata_batch must leave blank (no encryption)"
         required: false
         type: string
         default: ""
@@ -46,6 +46,11 @@ on:
         default: false
       subject_approved:
         description: "Subject_batch only: Jiwoo approved the subject-only pass"
+        required: true
+        type: boolean
+        default: false
+      metadata_approved:
+        description: "Metadata_batch only: Appendix AF metadata pass approved (LOG 2026-12-25)"
         required: true
         type: boolean
         default: false
@@ -79,11 +84,12 @@ jobs:
           REPILOT_PASSED: ${{ inputs.repilot_passed }}
           K_APPROVED: ${{ inputs.k_approved }}
           SUBJECT_APPROVED: ${{ inputs.subject_approved }}
+          METADATA_APPROVED: ${{ inputs.metadata_approved }}
           AGE_RECIPIENT_INPUT: ${{ inputs.age_recipient }}
         run: |
           set -euo pipefail
-          if { [ "$MODE" = "batch" ] || [ "$MODE" = "subject_batch" ]; } && [ -n "$AGE_RECIPIENT_INPUT" ]; then
-            echo "Batch/subject_batch must leave age_recipient blank; repo variable is used." >&2
+          if { [ "$MODE" = "batch" ] || [ "$MODE" = "subject_batch" ] || [ "$MODE" = "metadata_batch" ]; } && [ -n "$AGE_RECIPIENT_INPUT" ]; then
+            echo "Batch/subject_batch/metadata_batch must leave age_recipient blank." >&2
             exit 2
           fi
           args=(--mode "$MODE" --list "$LIST_PATH"
@@ -99,6 +105,9 @@ jobs:
           fi
           if [ "$SUBJECT_APPROVED" = "true" ]; then
             args+=(--subject-approved)
+          fi
+          if [ "$METADATA_APPROVED" = "true" ]; then
+            args+=(--metadata-approved)
           fi
           python3 runner/make_matrix.py "${args[@]}"
 
@@ -141,6 +150,7 @@ jobs:
           df -h
 
       - name: Install age v1.4.0 (official release, pinned checksum)
+        if: ${{ inputs.mode != 'metadata_batch' }}
         env:
           AGE_VERSION: v1.4.0
           AGE_TARBALL: age-v1.4.0-linux-amd64.tar.gz
@@ -176,13 +186,14 @@ jobs:
             --list-sha256 "$LIST_SHA256" \
             --age-recipient "$AGE_RECIPIENT" \
             --attempts 2 \
-            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }}
+            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }} \
+            ${{ inputs.mode == 'metadata_batch' && '--metadata-batch' || '' }}
 
       - name: Upload per-repo artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.mode == 'subject_batch' && 'subject-repo' || 'repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-repo' || inputs.mode == 'subject_batch' && 'subject-repo' || 'repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
@@ -233,6 +244,7 @@ jobs:
           df -h
 
       - name: Install age v1.4.0 (official release, pinned checksum)
+        if: ${{ inputs.mode != 'metadata_batch' }}
         env:
           AGE_VERSION: v1.4.0
           AGE_TARBALL: age-v1.4.0-linux-amd64.tar.gz
@@ -269,13 +281,14 @@ jobs:
             --age-recipient "$AGE_RECIPIENT" \
             --attempts 1 \
             ${{ inputs.mode == 'swh_prepare' && '--swh-prepare-only' || '--require-cooked-swh' }} \
-            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }}
+            ${{ inputs.mode == 'subject_batch' && '--subject-batch' || '' }} \
+            ${{ inputs.mode == 'metadata_batch' && '--metadata-batch' || '' }}
 
       - name: Upload per-repo artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-swh-repo' || inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
@@ -286,6 +299,11 @@ jobs:
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true
           exit 1
+
+
+
+
+
 
 
 
