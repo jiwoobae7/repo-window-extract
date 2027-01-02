@@ -14,7 +14,7 @@ on:
         description: "Which list"
         required: true
         type: choice
-        options: [validation30, sample8000]
+        options: [validation30, sample8000, sample_backstage]
       approved:
         description: "Jiwoo approved spending on this run (LOG)"
         required: true
@@ -65,6 +65,9 @@ jobs:
           if [ "$RUN_KIND" = "validation30" ]; then
             commits=config/validation_commits.jsonl
             models=claude-haiku-5-5,claude-sonnet-5-5
+          elif [ "$RUN_KIND" = "sample_backstage" ]; then
+            commits=config/sample_backstage_commits.jsonl
+            models=claude-haiku-5-5
           else
             commits=config/sample8000_commits.jsonl
             models=claude-haiku-5-5
