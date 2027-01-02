@@ -54,14 +54,13 @@ on:
         required: true
         type: boolean
         default: false
-      label_model:
-        description: "Extended_batch only: frozen label model (choice logged before the run)"
+      label_submit:
+        description: "Extended_batch only: submit labels (model fixed: claude-haiku-5-5, LOG review 152); false = extraction only, no spend"
         required: true
-        type: choice
-        options: [none, claude-haiku-5-5, claude-sonnet-5-5]
-        default: none
-      label_only_cids:
-        description: "Extended_batch resubmit only: JSON list of custom_ids from collect_summary.json"
+        type: boolean
+        default: false
+      label_only_cids_sha256:
+        description: "Extended_batch targeted run only: sha256 of config/label_only_cids.json ({repo_key: [custom_id]})"
         required: false
         type: string
         default: ""
@@ -150,7 +149,7 @@ jobs:
       # Frozen extended-pass config (LOG 2026-12-31); any change = new commit + review.
       BOTS_SHA256: eb8c9650767b7583e49d6e0ec4cd0ca1b0f28925a83d3b3ec7363d489c617f7e
       PSL_SHA256: 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
-      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
+      PROMPT_SHA256: a9051544b5331a9ab54070c1940a90ab7288eea2b1016e3abc35feb65e157459
     steps:
       - uses: actions/checkout@v4
 
@@ -213,15 +212,18 @@ jobs:
         continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          LABEL_MODEL: ${{ inputs.label_model }}
-          LABEL_ONLY_CIDS: ${{ inputs.label_only_cids }}
+          LABEL_MODEL: claude-haiku-5-5
+          LABEL_SUBMIT: ${{ inputs.label_submit }}
+          ONLY_CIDS_SHA256: ${{ inputs.label_only_cids_sha256 }}
         run: |
           set -euo pipefail
           mkdir -p out
-          label=submit
-          if [ "$LABEL_MODEL" = "none" ]; then label=none; fi
+          label=none
+          if [ "$LABEL_SUBMIT" = "true" ]; then label=submit; fi
           extra=()
-          if [ -n "$LABEL_ONLY_CIDS" ]; then extra+=(--label-only-cids "$LABEL_ONLY_CIDS"); fi
+          if [ -n "$ONLY_CIDS_SHA256" ]; then
+            extra+=(--label-only-cids-file config/label_only_cids.json --label-only-cids-sha256 "$ONLY_CIDS_SHA256")
+          fi
           python3 runner/run_one.py \
             --item-json "$ITEM_JSON" \
             --out "out/${{ matrix.repo_key }}" \
@@ -259,6 +261,16 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      # Job B reads only this: batch ids, no ciphertext (review 151 defect 6).
+      - name: Upload batch-id state only (extended_batch)
+        if: ${{ always() && inputs.mode == 'extended_batch' && hashFiles(format('out/{0}/labels/batches.json', matrix.repo_key)) != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: batches-ext-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          path: out/${{ matrix.repo_key }}/labels/batches.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Fail job if extraction failed
         if: ${{ (inputs.mode == 'extended_batch' && steps.extended.outcome != 'success') || (inputs.mode != 'extended_batch' && steps.extract.outcome != 'success') }}
         run: |
@@ -285,7 +297,7 @@ jobs:
       # Frozen extended-pass config (LOG 2026-12-31); any change = new commit + review.
       BOTS_SHA256: eb8c9650767b7583e49d6e0ec4cd0ca1b0f28925a83d3b3ec7363d489c617f7e
       PSL_SHA256: 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
-      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
+      PROMPT_SHA256: a9051544b5331a9ab54070c1940a90ab7288eea2b1016e3abc35feb65e157459
     steps:
       - uses: actions/checkout@v4
 
@@ -348,15 +360,18 @@ jobs:
         continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          LABEL_MODEL: ${{ inputs.label_model }}
-          LABEL_ONLY_CIDS: ${{ inputs.label_only_cids }}
+          LABEL_MODEL: claude-haiku-5-5
+          LABEL_SUBMIT: ${{ inputs.label_submit }}
+          ONLY_CIDS_SHA256: ${{ inputs.label_only_cids_sha256 }}
         run: |
           set -euo pipefail
           mkdir -p out
-          label=submit
-          if [ "$LABEL_MODEL" = "none" ]; then label=none; fi
+          label=none
+          if [ "$LABEL_SUBMIT" = "true" ]; then label=submit; fi
           extra=()
-          if [ -n "$LABEL_ONLY_CIDS" ]; then extra+=(--label-only-cids "$LABEL_ONLY_CIDS"); fi
+          if [ -n "$ONLY_CIDS_SHA256" ]; then
+            extra+=(--label-only-cids-file config/label_only_cids.json --label-only-cids-sha256 "$ONLY_CIDS_SHA256")
+          fi
           python3 runner/run_one.py \
             --item-json "$ITEM_JSON" \
             --out "out/${{ matrix.repo_key }}" \
@@ -392,6 +407,16 @@ jobs:
         with:
           name: ${{ inputs.mode == 'metadata_batch' && 'metadata-swh-repo' || inputs.mode == 'extended_batch' && 'ext-swh-repo' || inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
+          if-no-files-found: error
+          retention-days: 90
+
+      # Job B reads only this: batch ids, no ciphertext (review 151 defect 6).
+      - name: Upload batch-id state only (extended_batch)
+        if: ${{ always() && inputs.mode == 'extended_batch' && hashFiles(format('out/{0}/labels/batches.json', matrix.repo_key)) != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: batches-ext-swh-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          path: out/${{ matrix.repo_key }}/labels/batches.json
           if-no-files-found: error
           retention-days: 90
 

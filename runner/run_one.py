@@ -1454,9 +1454,10 @@ def main():
     parser.add_argument("--label-model", default="")
     parser.add_argument("--label", choices=["submit", "none"],
                         default="submit")
-    parser.add_argument("--label-only-cids", default="",
-                        help="JSON list of custom_ids to resubmit (from "
-                             "collect_summary.json); default all")
+    parser.add_argument("--label-only-cids-file", default="",
+                        help="JSON {repo_key: [custom_id]} for a targeted "
+                             "(re)submit; each repo takes only its own ids")
+    parser.add_argument("--label-only-cids-sha256", default="")
     args = parser.parse_args()
     item = json.loads(args.item_json)
     if args.extended_batch and (args.subject_batch or args.metadata_batch
@@ -1507,11 +1508,17 @@ def main():
                 raise ValueError("label prompt sha256 mismatch")
             cfg["prompt"], cfg["prompt_sha256"] = raw.decode(), \
                 args.label_prompt_sha256
-            if args.label_only_cids:
-                cfg["only_cids"] = set(json.loads(args.label_only_cids))
+            if args.label_only_cids_file:
+                if args.label != "submit":
+                    raise ValueError("targeted ids need --label submit")
+                cfg["only_cids"] = extended.load_only_cids(
+                    args.label_only_cids_file, args.label_only_cids_sha256,
+                    item.get("repo_key"))
             if args.label == "submit":
-                if args.label_model not in extended.MODEL_SETTINGS:
-                    raise ValueError("label model not frozen")
+                if args.label_model != extended.EXTENDED_RUN_MODEL:
+                    raise ValueError(
+                        f"extended run model must be "
+                        f"{extended.EXTENDED_RUN_MODEL} (LOG, review 152)")
                 if not os.environ.get("ANTHROPIC_API_KEY"):
                     raise ValueError("ANTHROPIC_API_KEY secret missing")
         except (OSError, ValueError) as exc:

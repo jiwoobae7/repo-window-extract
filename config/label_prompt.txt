@@ -20,7 +20,7 @@ A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/a
 A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreCreateTableParseTreeBuilder.java
 A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreDropTableParseTreeBuilder.java
 A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreTruncateTableParseTreeBuilder.java
-Answer: {"label": "explore"}
+Answer: {"label": "explore", "conf": 0.9}
 </example 1>
 
 <example 2>
@@ -30,7 +30,7 @@ Former-commit-id: 5ead15e88a69ee079bfc314c6097ff42617cf476
 Files changed (status letter, path):
 M src/LinearSolve.cpp
 M src/LinearSolve.h
-Answer: {"label": "non_explore"}
+Answer: {"label": "non_explore", "conf": 0.9}
 </example 2>
 
 <example 3>
@@ -48,7 +48,7 @@ M app/ts-monitor/collector/report_test.go
 M app/ts-monitor/main.go
 M app/ts-monitor/run/server.go
 M config/monitor.conf
-Answer: {"label": "explore"}
+Answer: {"label": "explore", "conf": 0.9}
 </example 3>
 
 <example 4>
@@ -59,7 +59,7 @@ Files changed (status letter, path):
 M docs/_config.yml
 M project/SparkBuild.scala
 M repl/src/main/scala/spark/repl/SparkILoop.scala
-Answer: {"label": "non_explore"}
+Answer: {"label": "non_explore", "conf": 0.9}
 </example 4>
 
 <example 5>
@@ -77,7 +77,7 @@ Message body:
 
 * Addressing review comments
 
-Answer: {"label": "explore"}
+Answer: {"label": "explore", "conf": 0.9}
 </example 5>
 
 <example 6>
@@ -86,7 +86,7 @@ Message body:
 (none)
 Files changed (status letter, path):
 M presto-verifier/src/main/java/com/facebook/presto/verifier/VerifierConfig.java
-Answer: {"label": "non_explore"}
+Answer: {"label": "non_explore", "conf": 0.9}
 </example 6>
 
 <example 7>
@@ -95,5 +95,5 @@ Message body:
 (none)
 Files changed (status letter, path):
 M agent/src/com/cloud/agent/vmdata/JettyVmDataServer.java
-Answer: {"label": "non_explore"}
+Answer: {"label": "non_explore", "conf": 0.9}
 </example 7>

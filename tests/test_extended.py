@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "extractor"))
@@ -70,6 +71,12 @@ def make_repo(tmp):
     commit("Add binary", {}, "2020-09-01T10:00:00") if False else None
     git(repo, "add", "bin.dat")
     commit("Add binary blob", {}, "2020-09-15T10:00:00")
+    # Hostile bytes (report 2026-12-31_04, defect 4): separators in the
+    # message, and paths with a tab, a newline, non-ASCII and an email.
+    commit(b"Sep \x1f in subject\n\nbody \x1e and \x1f here\n",
+           {"odd/a\tb.txt": "t\n", "odd/n\nl.txt": "n\n",
+            "odd/caf\u00e9.txt": "c\n", "odd/me@corp.example.com.txt": "e\n"},
+           "2020-10-01T10:00:00")
     return repo
 
 
@@ -179,7 +186,7 @@ def main():
         run_one, item, repo, out, recipient, cfg, client=client)
     assert all(e["pre_hash_match"] and e["post_hash_match"] for e in entries_out)
     v2 = {r["sha"]: r for r in records}
-    seen = set()
+    seen, hostile = set(), []
     for e, ent in zip(entries_out, item["entries"]):
         for label in ("pre", "post"):
             data = decrypt(out / e[f"ext_{label}_file"], key).decode()
@@ -206,10 +213,46 @@ def main():
                     assert r["bot_flag"] == "0" and r["author_domain_class"] == "webmail"
                     assert "�" in r["subject"] or "é" in r["subject"]
                 if r["subject"] == "Rename module":
-                    assert r["paths"].startswith("R src/plug.py"), r["paths"]
+                    assert json.loads(r["paths"]) == ["R src/plug.py"], r["paths"]
+                if r["subject"].startswith("Sep"):
+                    hostile.append(r)
                 if r["subject"] == "Add binary blob":
                     assert r["n_binary"] == "1"
     assert seen == set(v2)  # every V2 commit appears in some window here
+    # hostile commit: fields intact, paths decoded (not git-quoted), one
+    # visible line per path, email redacted in the path too
+    assert len({r["sha"] for r in hostile}) == 1 and hostile
+    h = hostile[0]
+    assert h["subject"] == "Sep \x1f in subject", repr(h["subject"])
+    assert h["body"] == "body \x1e and \x1f here", repr(h["body"])
+    hp = json.loads(h["paths"])
+    assert "A odd/a\\tb.txt" in hp and "A odd/n\\nl.txt" in hp, hp
+    assert "A odd/caf\u00e9.txt" in hp, hp
+    assert "A odd/<email>" in hp, hp  # regex takes ".txt" as part of the domain
+    assert h["paths_total"] == "4" and h["author_domain_class"] == "org"
+    txt = extended.llm_input(h, "full")
+    assert txt.count("\nA odd/") == 4 and "corp.example.com.txt" not in txt
+    # duplicate sha refused; unknown sha refused
+    hsha = h["sha"]
+    for bad_list in ([hsha, hsha], ["0" * 40]):
+        try:
+            extended.commit_records(repo, bad_list)
+            raise AssertionError(f"refusal missing for {bad_list[:1]}")
+        except RuntimeError:
+            pass
+    # new parser == git log on this repo (names, emails, subject, body)
+    meta, _ = extended.commit_records(repo)
+    log = subprocess.run(["git", "-C", str(repo), "log", "--no-merges",
+                          "--encoding=UTF-8", "-z",
+                          "--format=%H%x00%an%x00%ae%x00%s"],
+                         capture_output=True).stdout.decode("utf-8", "replace")
+    parts = log.split("\0")
+    for i in range(0, len(parts) - 3, 4):
+        sha = parts[i].strip("\n")
+        if sha == hsha:  # %s of this one contains \x1f: compared above
+            continue
+        assert (meta[sha]["an"], meta[sha]["ae"], meta[sha]["subject"]) == \
+            (parts[i + 1], parts[i + 2], parts[i + 3]), sha
     # no plaintext left in out/
     assert not list(out.glob(".ext_plain_*"))
     for p in out.rglob("*"):
@@ -236,6 +279,96 @@ def main():
         for raw in RAW_EMAILS:
             assert raw not in txt, "raw email sent to model"
     assert len({r["custom_id"] for r in reqs}) == len(reqs)
+    for r in reqs:
+        assert extended.CID_RE.match(r["custom_id"])
+        assert r["custom_id"].split("-")[0] == cmap[r["custom_id"]]["call"]
+
+    # targeted ids (defect 1): per-repo map, pinned sha, refusals
+    mine = sorted(cmap)[:3]
+    other = extended.custom_id(7, "f" * 40, "full")
+    good = tmp / "only.json"
+    good.write_text(json.dumps({"42": mine, "7": [other]}))
+    gsha = hashlib.sha256(good.read_bytes()).hexdigest()
+    assert extended.load_only_cids(good, gsha, 42) == set(mine)
+    assert extended.load_only_cids(good, gsha, 7) == {other}
+    for name, data, key_ in (("dup", {"42": [mine[0], mine[0]]}, 42),
+                            ("cross", {"42": [mine[0]], "7": [mine[0]]}, 42),
+                            ("bad", {"42": ["c1"]}, 42),
+                            ("absent", {"7": [other]}, 42)):
+        rk = key_
+        f = tmp / f"only_{name}.json"
+        f.write_text(json.dumps(data))
+        try:
+            extended.load_only_cids(f, hashlib.sha256(f.read_bytes()).hexdigest(), rk)
+            raise AssertionError(f"only-cids {name} not refused")
+        except ValueError:
+            pass
+    try:
+        extended.load_only_cids(good, "0" * 64, 42)
+        raise AssertionError("only-cids sha mismatch not refused")
+    except ValueError:
+        pass
+    out5 = tmp / "out5"
+    out5.mkdir()
+    c5 = FakeClient()
+    extended.extended_outputs(run_one, item, repo, out5, recipient,
+                              dict(cfg, only_cids=set(mine)), client=c5)
+    assert {r["custom_id"] for r in c5.messages.batches.calls[0]} == set(mine)
+    out6 = tmp / "out6"
+    out6.mkdir()
+    try:
+        extended.extended_outputs(run_one, item, repo, out6, recipient,
+                                  dict(cfg, only_cids={other}), client=FakeClient())
+        raise AssertionError("foreign id not refused")
+    except run_one.RunFailure as exc:
+        assert exc.reason == "config_error"
+
+    # validation input == main-pass input, byte for byte (defect 7)
+    import validate_labels
+    vlist = tmp / "vlist.jsonl"
+    vshas = sorted(seen)[:3]
+    vlist.write_text("".join(json.dumps({"id": f"X{i}", "repo": "o/r", "sha": s}) + "\n"
+                             for i, s in enumerate(vshas))
+                     + json.dumps({"id": "X9", "repo": "o/r", "sha": "e" * 40}) + "\n"
+                     + json.dumps({"id": "Y1", "repo": "o/gone", "sha": vshas[0]}) + "\n")
+    def fake_clone(r, dest):
+        if r == "o/gone":
+            raise RuntimeError("404")
+        subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(dest)], check=True)
+    vcalls = []
+    def vcreate(**params):
+        vcalls.append(params)
+        return SimpleNamespace(stop_reason="end_turn",
+                               content=[SimpleNamespace(type="text", text='{"label":"explore","conf":0.8}')],
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1,
+                                                     cache_read_input_tokens=0, cache_creation_input_tokens=0))
+    vclient = SimpleNamespace(messages=SimpleNamespace(create=vcreate))
+    psl_file = tmp / "psl.dat"
+    psl_file.write_text(PSL_TEXT)
+    pf = tmp / "prompt.txt"
+    pf.write_text(prompt)
+    vout = tmp / "v.jsonl.age"
+    summ = validate_labels.main([
+        "--commits", str(vlist), "--commits-sha256", hashlib.sha256(vlist.read_bytes()).hexdigest(),
+        "--prompt", str(pf), "--prompt-sha256", cfg["prompt_sha256"],
+        "--psl", str(psl_file), "--psl-sha256", hashlib.sha256(psl_file.read_bytes()).hexdigest(),
+        "--frozen-bots", str(bots_file), "--frozen-bots-sha256", bsha,
+        "--models", "claude-haiku-5-5,claude-sonnet-5-5", "--workers", "3",
+        "--age-recipient", recipient, "--out", str(vout)],
+        client=vclient, clone_fn=fake_clone)
+    vrows = [json.loads(l) for l in decrypt(vout, key).splitlines()]
+    assert len(vrows) == 5 * 2 * 2 and len(vcalls) == 3 * 2 * 2
+    st = {(r["id"], r["status"]) for r in vrows}
+    assert ("X9", "commit_missing") in st and ("Y1", "clone_failed") in st
+    by_sha_call = {(v["sha"], v["call"]): v["llm_input_sha256"] for v in cmap.values()}
+    for r in vrows:
+        if r["status"] == "ok":
+            sha = vshas[int(r["id"][1:])]
+            assert r["llm_input_sha256"] == by_sha_call[(sha, r["call"])], r
+    assert summ["status"] == {"ok": 12, "commit_missing": 4, "clone_failed": 4}
+    plain = vout.with_suffix(".summary.json").read_text()
+    assert "X0" not in plain and "explore" not in plain
+    assert not list(tmp.glob(".*.plain"))
 
     # V2 hash mismatch: refuses, writes nothing
     bad = json.loads(json.dumps(item))

@@ -6,11 +6,13 @@ touched: this module only reads extract_repo's records (sha, month) to fix
 the commit universe and the windows.
 
 Per repo:
-  1. Two hardened git log passes over HEAD (same flags as extract_repo):
-     (a) %H %an %ae %cn %ce %s %b + --name-status -M50%
-     (b) %H + --numstat --no-renames
-     Their sha sets must equal each other AND extract_repo's sha set,
-     otherwise the repo fails and nothing is written.
+  1. Hardened git passes (same -c flags as extract_repo) over the
+     non-merge commits reachable from HEAD: cat-file --batch for the raw
+     commit objects (length-delimited, so no byte in a message can shift a
+     field) and diff-tree --stdin -z for name-status -M50% and numstat
+     --no-renames (NUL-separated, paths unquoted).  Duplicate shas are
+     refused; every pass must return the same sha set, and that set must
+     equal extract_repo's, otherwise the repo fails and nothing is written.
   2. Derived fields per commit: name hashes, email-domain class + hashed
      registrable domain (pinned PSL), apache flags, capped body + cleaned
      body, capped paths with status letters, ins/del/binary totals, exact
@@ -55,9 +57,6 @@ GIT_TIMEOUT = 1800
 GIT_HARDENING = ["-c", "diff.renameLimit=1000", "-c", "core.fsmonitor=",
                  "-c", "core.pager=cat", "-c", "diff.external=",
                  "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
-RS, FS = "\x1e", "\x1f"
-FMT_A = f"{RS}%H{FS}%an{FS}%ae{FS}%cn{FS}%ce{FS}%s{FS}%b{FS}"
-FMT_B = f"{RS}%H{FS}"
 WEBMAIL = {
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
     "msn.com", "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com",
@@ -71,7 +70,6 @@ BOT_REGEX = re.compile(r"(\[bot\]|dependabot|renovate|github-actions|"
                        r"(^|[^a-z])bot([^a-z]|$))", re.I)
 TRAILER = re.compile(r"^(signed-off-by|co-authored-by|reviewed-by|acked-by|"
                      r"tested-by|reported-by|change-id|cc):", re.I)
-STATUS_LINE = re.compile(r"^[ACDMRTUXB]\d*\t")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
 
@@ -171,57 +169,172 @@ def load_psl(path, expected_sha256):
     return PSL(raw.decode("utf-8"))
 
 
-def _git(repo_path, args, env):
+def _git(repo_path, args, env, stdin=None):
+    """Bytes in, bytes out: nothing is decoded until fields are split."""
     proc = subprocess.run(
         ["git", *GIT_HARDENING, "-C", str(repo_path), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=GIT_TIMEOUT, env=env)
+        input=stdin, capture_output=True, timeout=GIT_TIMEOUT, env=env)
     if proc.returncode != 0:
-        raise RuntimeError(f"git {args[0]} failed: {proc.stderr[-300:]}")
+        err = proc.stderr.decode("utf-8", "replace")[-300:]
+        raise RuntimeError(f"git {args[0]} failed: {err}")
     return proc.stdout
 
 
-def git_passes(repo_path, env=None):
-    """Two git log passes over HEAD (non-merge commits, as extract_repo)."""
-    a = _git(repo_path, ["log", "--no-merges", "--encoding=UTF-8",
-                         f"--format={FMT_A}", "--name-status", "-M50%"], env)
-    b = _git(repo_path, ["log", "--no-merges", f"--format={FMT_B}",
-                         "--numstat", "--no-renames"], env)
-    meta = {}
-    for rec in a.split(RS)[1:]:
-        parts = rec.split(FS, 7)
-        if len(parts) != 8:
-            raise RuntimeError("pass A: malformed record")
-        sha, an, ae, cn, ce, subj, body, tail = parts
-        status = [l for l in tail.splitlines() if STATUS_LINE.match(l)]
-        if sha in meta:
+SHA_RE = re.compile(rb"^[0-9a-f]{40}$")
+
+
+def _dec(b, enc="utf-8"):
+    try:
+        return b.decode(enc, "replace")
+    except LookupError:  # unknown encoding header
+        return b.decode("utf-8", "replace")
+
+
+def parse_commit_object(raw):
+    """Raw commit object bytes -> (an, ae, cn, ce, subject, body).
+    Length-delimited by cat-file, so no byte in a message or name can
+    shift a field.  subject/body follow git's %s/%b: the first paragraph
+    (leading blank lines skipped) joined by spaces, then the rest."""
+    head, sep, msg = raw.partition(b"\n\n")
+    if not sep:
+        msg = b""
+    hdr = {}
+    for line in head.split(b"\n"):
+        if line.startswith(b" "):  # continuation (gpgsig, mergetag)
             continue
-        meta[sha] = dict(an=an, ae=ae, cn=cn, ce=ce, subject=subj,
-                         body=body.strip("\n"), status=status)
-    totals = {}
-    for rec in b.split(RS)[1:]:
-        sha, _, tail = rec.partition(FS)
-        ins = dele = nbin = 0
-        for line in tail.splitlines():
-            p = line.split("\t")
-            if len(p) < 3:
+        k, _, v = line.partition(b" ")
+        hdr.setdefault(k, v)
+    enc = _dec(hdr.get(b"encoding", b"utf-8")).strip() or "utf-8"
+
+    def ident(v):
+        gt = v.rfind(b">")
+        lt = v.rfind(b"<", 0, gt)
+        if gt < 0 or lt < 0:
+            return _dec(v.strip(), enc), ""
+        return _dec(v[:lt].strip(), enc), _dec(v[lt + 1:gt], enc)
+
+    an, ae = ident(hdr.get(b"author", b""))
+    cn, ce = ident(hdr.get(b"committer", b""))
+    lines = _dec(msg, enc).split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    subj = []
+    while i < len(lines) and lines[i].strip():
+        subj.append(lines[i].rstrip())  # git %s: trailing space only
+        i += 1
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    body = "\n".join(lines[i:]).rstrip()
+    return an, ae, cn, ce, " ".join(subj), body
+
+
+def _cat_file(repo_path, shas, env):
+    out = _git(repo_path, ["cat-file", "--batch"], env,
+               stdin="".join(s + "\n" for s in shas).encode())
+    objs, pos = {}, 0
+    for sha in shas:
+        nl = out.index(b"\n", pos)
+        head = out[pos:nl].split(b" ")
+        if len(head) != 3 or head[0].decode() != sha or head[1] != b"commit":
+            raise RuntimeError(f"cat-file: unexpected header for {sha}")
+        size = int(head[2])
+        objs[sha] = out[nl + 1:nl + 1 + size]
+        pos = nl + 1 + size + 1
+    if pos != len(out):
+        raise RuntimeError("cat-file: trailing output")
+    return objs
+
+
+def _diff_tree(repo_path, shas, env, mode):
+    """-z token stream -> {sha: [tokens]}.  Paths arrive unquoted."""
+    flags = (["--name-status", "-M50%"] if mode == "status"
+             else ["--numstat", "--no-renames"])
+    out = _git(repo_path, ["diff-tree", "--stdin", "-r", "-z", "--root",
+                           "--always", *flags], env,
+               stdin="".join(s + "\n" for s in shas).encode())
+    toks = out.split(b"\0")
+    if toks and toks[-1] == b"":
+        toks.pop()
+    res, cur, i = {}, None, 0
+    while i < len(toks):
+        t = toks[i]
+        if mode == "status":
+            if SHA_RE.match(t):  # status tokens are upper-case letters
+                cur = t.decode()
+                if cur in res:
+                    raise RuntimeError(f"diff-tree: duplicate sha {cur}")
+                res[cur] = []
+                i += 1
                 continue
-            if p[0] == "-" or p[1] == "-":
+            if cur is None:
+                raise RuntimeError("diff-tree: entry before sha")
+            st = t.decode()
+            n = 2 if st[:1] in ("R", "C") else 1
+            paths = [_dec(x) for x in toks[i + 1:i + 1 + n]]
+            if len(paths) != n:
+                raise RuntimeError("diff-tree: truncated entry")
+            res[cur].append((st, paths[-1]))
+            i += 1 + n
+        else:
+            if SHA_RE.match(t):
+                cur = t.decode()
+                if cur in res:
+                    raise RuntimeError(f"diff-tree: duplicate sha {cur}")
+                res[cur] = []
+            else:
+                if cur is None:
+                    raise RuntimeError("diff-tree: entry before sha")
+                p = t.split(b"\t", 2)
+                if len(p) != 3:
+                    raise RuntimeError("diff-tree: malformed numstat")
+                res[cur].append((p[0], p[1]))
+            i += 1
+    return res
+
+
+def commit_records(repo_path, shas=None, env=None):
+    """Per-commit metadata and totals, robust to any byte in messages,
+    names or paths.  shas=None: every non-merge commit reachable from HEAD
+    (the set extract_repo uses).  Duplicate shas are refused, and all three
+    git passes must return exactly the requested sha set."""
+    if shas is None:
+        shas = _git(repo_path, ["rev-list", "--no-merges", "HEAD"],
+                    env).decode().split()
+    shas = list(shas)
+    if len(set(shas)) != len(shas):
+        raise RuntimeError("duplicate sha in commit list")
+    want = set(shas)
+    objs = _cat_file(repo_path, shas, env)
+    status = _diff_tree(repo_path, shas, env, "status")
+    nums = _diff_tree(repo_path, shas, env, "numstat")
+    if set(objs) != want or set(status) != want or set(nums) != want:
+        raise RuntimeError("git passes returned different sha sets")
+    meta, totals = {}, {}
+    for sha in shas:
+        an, ae, cn, ce, subj, body = parse_commit_object(objs[sha])
+        meta[sha] = dict(an=an, ae=ae, cn=cn, ce=ce, subject=subj,
+                         body=body, status=status[sha])
+        ins = dele = nbin = 0
+        for a, d in nums[sha]:
+            if a == b"-" or d == b"-":
                 nbin += 1
             else:
-                ins += int(p[0])
-                dele += int(p[1])
-        totals.setdefault(sha, (ins, dele, nbin))
-    if set(meta) != set(totals):
-        raise RuntimeError("pass A / pass B sha sets differ")
+                ins += int(a)
+                dele += int(d)
+        totals[sha] = (ins, dele, nbin)
     return meta, totals
 
 
+def show_path(path):
+    """One visible line per path: control chars escaped, emails redacted."""
+    esc = "".join(c if c.isprintable() else
+                  c.encode("unicode_escape").decode("ascii") for c in path)
+    return redact_emails(esc)
+
+
 def ext_row(sha, month, m, t, psl, bot_hashes):
-    paths = []
-    for line in m["status"]:
-        p = line.split("\t")
-        paths.append(f"{p[0][0]} {p[-1]}")
+    paths = [f"{st[0]} {show_path(path)}" for st, path in m["status"]]
     ac, ah, af = domain_fields(m["ae"], psl)
     cc, ch, cf = domain_fields(m["ce"], psl)
     email = (m["ae"] or "").strip().lower()
@@ -237,7 +350,7 @@ def ext_row(sha, month, m, t, psl, bot_hashes):
         "subject": redact_emails(m["subject"])[:SUBJECT_CAP],
         "body": body[:BODY_CAP], "body_truncated": int(len(body) > BODY_CAP),
         "body_clean": clean_body(body[:BODY_CAP]),
-        "paths": "\n".join(paths[:PATHS_CAP]), "paths_total": len(paths),
+        "paths": json.dumps(paths[:PATHS_CAP], ensure_ascii=False), "paths_total": len(paths),
         "paths_truncated": int(len(paths) > PATHS_CAP),
         "ins_total": t[0], "del_total": t[1], "n_binary": t[2],
         "bot_flag": int(bool(email) and sha256_text(email) in bot_hashes),
@@ -279,7 +392,7 @@ def llm_input(row, call):
     subj = row["subject"]
     if call == "subj":
         return f"Subject: {subj}"
-    paths = row["paths"].split("\n") if row["paths"] else []
+    paths = json.loads(row["paths"]) if row["paths"] else []
     shown = paths[:LLM_PATHS_CAP]
     more = (f"\n(+{len(paths) - len(shown)} more files)"
             if len(paths) > len(shown) else "")
@@ -289,8 +402,46 @@ def llm_input(row, call):
             + ("\n".join(shown) or "(none)") + more)
 
 
+CALLS = ("full", "subj")
+CID_RE = re.compile(r"^(full|subj)-[0-9a-f]{40}$")
+# The full and any pool run use this model only (LOG 2026-12-31, review
+# 152).  Sonnet stays in MODEL_SETTINGS for the validation run only.
+EXTENDED_RUN_MODEL = "claude-haiku-5-5"
+
+
 def custom_id(repo_key, sha, call):
-    return sha256_text(f"{repo_key}|{sha}|{call}")[:32]
+    """'<call>-<40 hex>': the call is visible to Job B (usage by model x
+    call) without the sealed map; the hash hides repo and sha."""
+    if call not in CALLS:
+        raise ValueError(f"unknown call {call!r}")
+    return f"{call}-" + sha256_text(f"{repo_key}|{sha}|{call}")[:40]
+
+
+def load_only_cids(path, expected_sha256, repo_key):
+    """Targeted (re)submit list: JSON {repo_key: [custom_id, ...]}, pinned
+    by sha256.  Each repo takes only its own ids.  Refused: a sha mismatch,
+    a malformed id, a duplicate id (within or across repos), or a repo that
+    is not in the map (it should not be in the matrix)."""
+    raw = open(path, "rb").read()
+    got = hashlib.sha256(raw).hexdigest()
+    if got != expected_sha256:
+        raise ValueError(f"only-cids file sha256 {got} != {expected_sha256}")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("only-cids file must map repo_key -> [ids]")
+    seen = set()
+    for key, ids in data.items():
+        if not isinstance(ids, list) or not ids:
+            raise ValueError(f"only-cids: empty or bad list for {key}")
+        for cid in ids:
+            if not isinstance(cid, str) or not CID_RE.match(cid):
+                raise ValueError(f"only-cids: malformed id under {key}")
+            if cid in seen:
+                raise ValueError("only-cids: duplicate id")
+            seen.add(cid)
+    if str(repo_key) not in data:
+        raise ValueError(f"only-cids: repo {repo_key} not in the map")
+    return set(data[str(repo_key)])
 
 
 def request_params(model, prompt, text):
@@ -322,7 +473,7 @@ def split_requests(requests):
         yield chunk
 
 
-def build_requests(repo_key, rows, model, prompt, calls=("full", "subj"),
+def build_requests(repo_key, rows, model, prompt, calls=CALLS,
                    only_cids=None):
     """rows: unique ext rows for the union window.  Returns (requests,
     custom_map).  Every row is labelled, bots included.  only_cids: a
@@ -370,7 +521,7 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
         exc.subject_entries = checks
         raise exc
     try:
-        meta, totals = git_passes(repo_path, env=ro.GIT_ENV)
+        meta, totals = commit_records(repo_path, env=ro.GIT_ENV)
     except subprocess.TimeoutExpired:
         raise ro.RunFailure("timeout", "extended git pass timed out")
     except Exception as exc:
@@ -405,10 +556,12 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
         requests, cmap = build_requests(
             item["repo_key"], [rows[s] for s in sorted(union)],
             cfg["model"], cfg["prompt"], only_cids=cfg.get("only_cids"))
-        if cfg.get("only_cids") is not None and \
-                len(requests) != len(cfg["only_cids"]):
-            raise ro.RunFailure("config_error", "resubmit ids not all found",
-                                retryable=False)
+        if cfg.get("only_cids") is not None:
+            missing = len(cfg["only_cids"]) - len(requests)
+            if missing:
+                raise ro.RunFailure(
+                    "config_error", f"{missing} targeted id(s) not in this "
+                    "repo's windows", retryable=False)
         if client is None:
             import anthropic  # pinned in the workflow
             client = anthropic.Anthropic()  # ANTHROPIC_API_KEY secret

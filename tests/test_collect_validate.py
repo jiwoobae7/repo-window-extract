@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runner"))
-import collect_labels, validate_labels, extended  # noqa: E402
+import collect_labels, extended  # noqa: E402
 
 def msg(text, stop="end_turn"):
     return NS(stop_reason=stop, content=[NS(type="text", text=text)],
@@ -28,52 +28,59 @@ def main():
     key = tmp / "k"; subprocess.run(["age-keygen", "-pq", "-o", str(key)], check=True, capture_output=True)
     rcp = [l.split(": ")[1] for l in key.read_text().splitlines() if l.startswith("# public key:")][0]
     art = tmp / "art"
-    for rk, bids in ((1, ["b1"]), (2, ["b2", "b3"])):
-        d = art / f"ext-repo-{rk}" / "labels"; d.mkdir(parents=True)
+    def state(rk, bids, name=None):
+        d = art / (name or f"batches-ext-{rk}-x"); d.mkdir(parents=True)
         (d / "batches.json").write_text(json.dumps({"repo_key": rk, "model": "claude-haiku-5-5", "prompt_sha256": "x", "batch_ids": bids}))
+    state(1, ["b1"]); state(2, ["b2", "b3"])
+    cid = lambda n, call="full": extended.custom_id(1, f"{n:040x}", call)
     ok = NS(type="succeeded", message=msg('{"label":"explore","conf":0.9}'))
-    res = {"b1": [NS(custom_id="c1", result=ok),
-                  NS(custom_id="c2", result=NS(type="succeeded", message=msg("not json"))),
-                  NS(custom_id="c3", result=NS(type="errored")),
-                  NS(custom_id="c4", result=NS(type="succeeded", message=msg("", stop="refusal")))],
+    res = {"b1": [NS(custom_id=cid(1), result=ok),
+                  NS(custom_id=cid(1), result=ok),  # repeated id: kept once
+                  NS(custom_id=cid(1, "subj"), result=ok),
+                  NS(custom_id=cid(2), result=NS(type="succeeded", message=msg("not json"))),
+                  NS(custom_id=cid(3), result=NS(type="errored")),
+                  NS(custom_id=cid(4), result=NS(type="succeeded", message=msg("", stop="refusal")))],
            "b2": [], "b3": []}
     now = datetime(2027, 1, 2, tzinfo=timezone.utc)
     c = client({"b1": "ended", "b2": "ended", "b3": "in_progress"}, res, now - timedelta(days=1))
     out = tmp / "out"
     s = collect_labels.main(["--artifacts", str(art), "--out", str(out), "--age-recipient", rcp], client=c, now=now)
     assert s["repos_collected"] == 1 and s["repos_still_processing"] == 1
-    assert s["status_counts"] == {"ok": 1, "parse_error": 1, "errored": 1, "refusal": 1}, s
-    assert s["resubmit_custom_ids"] == {"1": ["c3"]}
+    assert s["status_counts"] == {"ok": 2, "parse_error": 1, "errored": 1, "refusal": 1}, s
+    assert s["duplicate_results_dropped"] == 1
+    assert s["resubmit_custom_ids"] == {"1": [cid(3)]}
+    u = s["usage_by_model_call"]
+    assert set(u) == {"claude-haiku-5-5|full", "claude-haiku-5-5|subj"}, u
+    assert u["claude-haiku-5-5|full"]["requests"] == 4 and u["claude-haiku-5-5|subj"]["requests"] == 1
+    assert u["claude-haiku-5-5|subj"]["input_tokens"] == 100
     assert not (out / "labels_2.jsonl.age").exists()
     rows = [json.loads(l) for l in subprocess.run(["age", "-d", "-i", str(key), str(out / "labels_1.jsonl.age")], capture_output=True, check=True).stdout.splitlines()]
-    assert {r["custom_id"]: r["status"] for r in rows} == {"c1": "ok", "c2": "parse_error", "c3": "errored", "c4": "refusal"}
+    assert len(rows) == 5 and len({r["custom_id"] for r in rows}) == 5
     assert not list(out.glob(".*plain"))
     plain = (out / "collect_summary.json").read_text()
     assert "explore" not in plain
-    # 29-day refusal
-    c_old = client({"b1": "ended"}, res, now - timedelta(days=30))
-    (art / "ext-repo-2").rename(tmp / "moved")
+    (art / "batches-ext-2-x" / "batches.json").unlink(); (art / "batches-ext-2-x").rmdir()
+    # 29-day boundary: exactly 29 days is refused; 28d23h is not
+    for age_, refused in ((timedelta(days=29), True), (timedelta(days=28, hours=23), False)):
+        c_old = client({"b1": "ended"}, res, now - age_)
+        try:
+            collect_labels.main(["--artifacts", str(art), "--out", str(tmp / "o2"), "--age-recipient", rcp], client=c_old, now=now)
+            assert not refused, "29-day batch not refused"
+        except RuntimeError:
+            assert refused, age_
+    # duplicate batch id in one state, and two states for one repo: refused
+    state(3, ["b1", "b1"])
     try:
-        collect_labels.main(["--artifacts", str(art), "--out", str(tmp / "o2"), "--age-recipient", rcp], client=c_old, now=now)
-        raise AssertionError("old batch not refused")
+        collect_labels.main(["--artifacts", str(art), "--out", str(tmp / "o3"), "--age-recipient", rcp], client=client({"b1": "ended"}, res, now), now=now)
+        raise AssertionError("duplicate batch id not refused")
     except RuntimeError:
         pass
-    # validate: fake fetch + fake client, both models x 2 calls
-    calls = []
-    def fake_create(**p):
-        calls.append(p); assert "temperature" not in p
-        return msg('{"label":"non_explore","conf":0.7}')
-    vc = NS(messages=NS(create=fake_create))
-    commits = tmp / "c.jsonl"; commits.write_text(json.dumps({"blind_id": "V01", "repo": "o/r", "sha": "a" * 40}) + "\n")
-    api = {"commit": {"message": "Fix bug\n\nSigned-off-by: A <a@b.com>\nmore"}, "files": [{"status": "renamed", "filename": "x.py"}]}
-    prompt = ROOT / "config" / "label_prompt.txt"
-    psha = hashlib.sha256(prompt.read_bytes()).hexdigest()
-    vout = tmp / "v.json"
-    validate_labels.main(["--commits", str(commits), "--prompt", str(prompt), "--prompt-sha256", psha, "--out", str(vout)], client=vc, fetch=lambda r, s, t: api)
-    v = json.loads(vout.read_text())
-    assert len(v) == 4 and all(r["status"] == "ok" for r in v)
-    assert {c["model"] for c in calls} == {"claude-haiku-5-5", "claude-sonnet-5-5"}
-    full = [c for c in calls if "Files changed" in c["messages"][0]["content"]][0]["messages"][0]["content"]
-    assert "a@b.com" not in full and "R x.py" in full and "Signed-off-by" not in full
-    print("COLLECT/VALIDATE TESTS PASS")
+    (art / "batches-ext-3-x" / "batches.json").unlink(); (art / "batches-ext-3-x").rmdir()
+    state(1, ["b1"], name="batches-ext-swh-1-x")
+    try:
+        collect_labels.main(["--artifacts", str(art), "--out", str(tmp / "o4"), "--age-recipient", rcp], client=client({"b1": "ended"}, res, now), now=now)
+        raise AssertionError("two states for one repo not refused")
+    except SystemExit:
+        pass
+    print("COLLECT TESTS PASS")
 main()

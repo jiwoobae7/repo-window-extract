@@ -3,7 +3,8 @@
 
 Runs in its own workflow job: no checkout of any project repository, no
 clone, no decryption.  Input: the downloaded per-repo artifacts of one
-extended_batch run (each holds labels/batches.json with batch ids only).
+extended_batch run: the batches-* artifacts, each holding one batches.json
+(batch ids only, no ciphertext).
 Output per repo: labels_<repo_key>.jsonl.age (custom_id, status, label,
 conf, usage), age-encrypted to the same recipient.  The only plaintext is
 collect_summary.json: totals over ALL repos (no per-repo counts) and the
@@ -16,7 +17,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 AGE_RECIPIENT_RE = re.compile(r"^age1pq[0-9a-z]+$")
@@ -48,19 +49,28 @@ def usage_dict(msg):
 
 
 def collect_repo(client, state, now):
-    rows, pending = [], []
-    for bid in state["batch_ids"]:
+    """Rows for one repo, one per custom_id (a repeated id is kept once and
+    counted).  Refuses a duplicate batch id or a batch >= 29 days old."""
+    ids = state["batch_ids"]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("duplicate batch id in state")
+    rows, pending, seen, dup = [], [], set(), 0
+    for bid in ids:
         b = client.messages.batches.retrieve(bid)
         created = b.created_at if isinstance(b.created_at, datetime) else \
             datetime.fromisoformat(str(b.created_at).replace("Z", "+00:00"))
-        if (now - created).days > COLLECT_WINDOW_DAYS:
-            raise RuntimeError(f"batch older than {COLLECT_WINDOW_DAYS}d")
+        if now - created >= timedelta(days=COLLECT_WINDOW_DAYS):
+            raise RuntimeError(f"batch {COLLECT_WINDOW_DAYS}+ days old")
         if b.processing_status != "ended":
             pending.append(bid)
     if pending:
-        return None, pending
-    for bid in state["batch_ids"]:
+        return None, pending, 0
+    for bid in ids:
         for res in client.messages.batches.results(bid):
+            if res.custom_id in seen:
+                dup += 1
+                continue
+            seen.add(res.custom_id)
             rtype = res.result.type
             if rtype == "succeeded":
                 st, label, conf = parse_message(res.result.message)
@@ -70,7 +80,7 @@ def collect_repo(client, state, now):
             else:
                 rows.append({"custom_id": res.custom_id, "status": rtype,
                              "label": "", "conf": "", "usage": {}})
-    return rows, []
+    return rows, [], dup
 
 
 def seal(data, dest, recipient):
@@ -101,11 +111,15 @@ def main(argv=None, client=None, now=None):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     summary = {"repos_collected": 0, "repos_still_processing": 0,
-               "status_counts": {}, "usage_by_model": {},
-               "resubmit_custom_ids": {}}
-    for state_path in sorted(Path(args.artifacts).glob("*/labels/batches.json")):
+               "status_counts": {}, "usage_by_model_call": {},
+               "duplicate_results_dropped": 0, "resubmit_custom_ids": {}}
+    seen_repos = set()
+    for state_path in sorted(Path(args.artifacts).glob("*/batches.json")):
         state = json.loads(state_path.read_text())
-        rows, pending = collect_repo(client, state, now)
+        if state["repo_key"] in seen_repos:
+            sys.exit(f"two batch states for repo {state['repo_key']}")
+        seen_repos.add(state["repo_key"])
+        rows, pending, dup = collect_repo(client, state, now)
         if rows is None:
             summary["repos_still_processing"] += 1
             continue
@@ -113,11 +127,15 @@ def main(argv=None, client=None, now=None):
              .encode(), out / f"labels_{state['repo_key']}.jsonl.age",
              args.age_recipient)
         summary["repos_collected"] += 1
-        u = summary["usage_by_model"].setdefault(state["model"], {})
+        summary["duplicate_results_dropped"] += dup
         bad = []
         for r in rows:
             sc = summary["status_counts"]
             sc[r["status"]] = sc.get(r["status"], 0) + 1
+            call = r["custom_id"].split("-", 1)[0]
+            u = summary["usage_by_model_call"].setdefault(
+                f"{state['model']}|{call}", {"requests": 0})
+            u["requests"] += 1
             for k, v in r["usage"].items():
                 u[k] = u.get(k, 0) + v
             if r["status"] in ("errored", "expired", "canceled"):

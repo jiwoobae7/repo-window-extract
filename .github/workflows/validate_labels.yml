@@ -1,18 +1,29 @@
 name: Validate labels
 
-# Validation run (LOG 2026-12-31): both frozen models on the 30 hand-coded
-# PRE-entry commits (config/validation_commits.jsonl: blind_id, repo, sha
-# only), synchronous calls, frozen prompt.  Output is plain: pre-entry,
-# public commits, labels only.
+# Label a fixed commit list with the frozen prompt (LOG 2026-12-31,
+# 2027-01-02).  Input is built by the extended pass's own code on a fresh
+# clone (runner/validate_labels.py), never from the GitHub API.
+#   validation30: the 30 hand-coded pre-entry commits, both frozen models.
+#   sample8000:   Muse's old-label sample (pre + post entry), Haiku only.
+# Output is age-encrypted; the only plaintext is a count summary.
 
 on:
   workflow_dispatch:
     inputs:
-      validation_approved:
-        description: "Jiwoo approved spending on the validation run (LOG)"
+      run_kind:
+        description: "Which list"
+        required: true
+        type: choice
+        options: [validation30, sample8000]
+      approved:
+        description: "Jiwoo approved spending on this run (LOG)"
         required: true
         type: boolean
         default: false
+      commits_sha256:
+        description: "sha256 of the commit list for this run"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,28 +31,53 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 300
     env:
-      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
+      AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+      BOTS_SHA256: eb8c9650767b7583e49d6e0ec4cd0ca1b0f28925a83d3b3ec7363d489c617f7e
+      PSL_SHA256: 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
+      PROMPT_SHA256: a9051544b5331a9ab54070c1940a90ab7288eea2b1016e3abc35feb65e157459
     steps:
       - uses: actions/checkout@v4
       - name: Gate
-        run: test "${{ inputs.validation_approved }}" = "true"
-      - name: Verify prompt and install SDK
+        run: test "${{ inputs.approved }}" = "true"
+      - name: Install age v1.4.0 (official release, pinned checksum) and SDK
+        env:
+          AGE_VERSION: v1.4.0
+          AGE_TARBALL: age-v1.4.0-linux-amd64.tar.gz
+          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
         run: |
           set -euo pipefail
-          echo "$PROMPT_SHA256  config/label_prompt.txt" | sha256sum --check --strict
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "/tmp/$AGE_TARBALL" \
+            "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_TARBALL"
+          echo "$AGE_SHA256  /tmp/$AGE_TARBALL" | sha256sum --check --strict
+          tar -xzf "/tmp/$AGE_TARBALL" -C /tmp
+          sudo install -m 0755 /tmp/age/age /usr/local/bin/age
+          test "$(age --version)" = "v1.4.0"
           python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
-      - name: Label the validation commits with both models
+      - name: Label the list
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_KIND: ${{ inputs.run_kind }}
+          COMMITS_SHA256: ${{ inputs.commits_sha256 }}
         run: |
           set -euo pipefail
-          python3 runner/validate_labels.py --prompt-sha256 "$PROMPT_SHA256" --out validation_labels.json
+          if [ "$RUN_KIND" = "validation30" ]; then
+            commits=config/validation_commits.jsonl
+            models=claude-haiku-5-5,claude-sonnet-5-5
+          else
+            commits=config/sample8000_commits.jsonl
+            models=claude-haiku-5-5
+          fi
+          python3 runner/validate_labels.py \
+            --commits "$commits" --commits-sha256 "$COMMITS_SHA256" \
+            --prompt-sha256 "$PROMPT_SHA256" \
+            --psl-sha256 "$PSL_SHA256" --frozen-bots-sha256 "$BOTS_SHA256" \
+            --models "$models" --age-recipient "$AGE_RECIPIENT" \
+            --out "labels_${RUN_KIND}.jsonl.age"
       - uses: actions/upload-artifact@v4
         with:
-          name: validation-labels
-          path: validation_labels.json
+          name: labels-${{ inputs.run_kind }}-${{ github.run_id }}
+          path: labels_${{ inputs.run_kind }}.jsonl*
           if-no-files-found: error
           retention-days: 90
