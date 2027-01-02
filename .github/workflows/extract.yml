@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pilot, swh_prepare, batch, subject_batch, or metadata_batch (locked list)"
+        description: "pilot, swh_prepare, batch, subject_batch, metadata_batch, or extended_batch (locked list)"
         required: true
         type: choice
-        options: [pilot, swh_prepare, batch, subject_batch, metadata_batch]
+        options: [pilot, swh_prepare, batch, subject_batch, metadata_batch, extended_batch]
         default: pilot
       list_path:
         description: "JSONL list path in this repository"
@@ -49,6 +49,22 @@ on:
         required: true
         type: boolean
         default: false
+      extended_approved:
+        description: "Extended_batch only: Jiwoo approved list sha256 + frozen prompt (LOG)"
+        required: true
+        type: boolean
+        default: false
+      label_model:
+        description: "Extended_batch only: frozen label model (choice logged before the run)"
+        required: true
+        type: choice
+        options: [none, claude-haiku-5-5, claude-sonnet-5-5]
+        default: none
+      label_only_cids:
+        description: "Extended_batch resubmit only: JSON list of custom_ids from collect_summary.json"
+        required: false
+        type: string
+        default: ""
       metadata_approved:
         description: "Metadata_batch only: Appendix AF metadata pass approved (LOG 2026-12-25)"
         required: true
@@ -85,10 +101,11 @@ jobs:
           K_APPROVED: ${{ inputs.k_approved }}
           SUBJECT_APPROVED: ${{ inputs.subject_approved }}
           METADATA_APPROVED: ${{ inputs.metadata_approved }}
+          EXTENDED_APPROVED: ${{ inputs.extended_approved }}
           AGE_RECIPIENT_INPUT: ${{ inputs.age_recipient }}
         run: |
           set -euo pipefail
-          if { [ "$MODE" = "batch" ] || [ "$MODE" = "subject_batch" ] || [ "$MODE" = "metadata_batch" ]; } && [ -n "$AGE_RECIPIENT_INPUT" ]; then
+          if { [ "$MODE" = "batch" ] || [ "$MODE" = "subject_batch" ] || [ "$MODE" = "metadata_batch" ] || [ "$MODE" = "extended_batch" ]; } && [ -n "$AGE_RECIPIENT_INPUT" ]; then
             echo "Batch/subject_batch/metadata_batch must leave age_recipient blank." >&2
             exit 2
           fi
@@ -109,6 +126,9 @@ jobs:
           if [ "$METADATA_APPROVED" = "true" ]; then
             args+=(--metadata-approved)
           fi
+          if [ "$EXTENDED_APPROVED" = "true" ]; then
+            args+=(--extended-approved)
+          fi
           python3 runner/make_matrix.py "${args[@]}"
 
   extract_live:
@@ -127,6 +147,10 @@ jobs:
       ITEM_JSON: ${{ matrix.item_json }}
       LIST_SHA256: ${{ needs.prepare.outputs.list_sha256 }}
       MODE: ${{ inputs.mode }}
+      # Frozen extended-pass config (LOG 2026-12-31); any change = new commit + review.
+      BOTS_SHA256: eb8c9650767b7583e49d6e0ec4cd0ca1b0f28925a83d3b3ec7363d489c617f7e
+      PSL_SHA256: 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
+      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
     steps:
       - uses: actions/checkout@v4
 
@@ -174,8 +198,45 @@ jobs:
           test "$(cd extractor && python3 -c 'from filelevel_extract import extraction_hash; print(extraction_hash())')" = \
             "3d06fcf75b58806f"
 
+      - name: Verify frozen extended-pass config (extended_batch only)
+        if: ${{ inputs.mode == 'extended_batch' }}
+        run: |
+          set -euo pipefail
+          echo "$BOTS_SHA256  config/bots_frozen.txt" | sha256sum --check --strict
+          echo "$PSL_SHA256  config/public_suffix_list.dat" | sha256sum --check --strict
+          echo "$PROMPT_SHA256  config/label_prompt.txt" | sha256sum --check --strict
+          python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
+
+      - name: Extended pass, one attempt (extended_batch only)
+        if: ${{ inputs.mode == 'extended_batch' }}
+        id: extended
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LABEL_MODEL: ${{ inputs.label_model }}
+          LABEL_ONLY_CIDS: ${{ inputs.label_only_cids }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          label=submit
+          if [ "$LABEL_MODEL" = "none" ]; then label=none; fi
+          extra=()
+          if [ -n "$LABEL_ONLY_CIDS" ]; then extra+=(--label-only-cids "$LABEL_ONLY_CIDS"); fi
+          python3 runner/run_one.py \
+            --item-json "$ITEM_JSON" \
+            --out "out/${{ matrix.repo_key }}" \
+            --list-sha256 "$LIST_SHA256" \
+            --age-recipient "$AGE_RECIPIENT" \
+            --attempts 1 \
+            --extended-batch \
+            --frozen-bots-sha256 "$BOTS_SHA256" \
+            --psl-sha256 "$PSL_SHA256" \
+            --label-prompt-sha256 "$PROMPT_SHA256" \
+            --label "$label" --label-model "$LABEL_MODEL" "${extra[@]}"
+
       - name: HEAD clone or SWH vault fetch, and extract one repo
         id: extract
+        if: ${{ inputs.mode != 'extended_batch' }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -193,13 +254,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-repo' || inputs.mode == 'subject_batch' && 'subject-repo' || 'repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-repo' || inputs.mode == 'extended_batch' && 'ext-repo' || inputs.mode == 'subject_batch' && 'subject-repo' || 'repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
 
       - name: Fail job if extraction failed
-        if: steps.extract.outcome != 'success'
+        if: ${{ (inputs.mode == 'extended_batch' && steps.extended.outcome != 'success') || (inputs.mode != 'extended_batch' && steps.extract.outcome != 'success') }}
         run: |
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true
@@ -221,6 +282,10 @@ jobs:
       ITEM_JSON: ${{ matrix.item_json }}
       LIST_SHA256: ${{ needs.prepare.outputs.list_sha256 }}
       MODE: ${{ inputs.mode }}
+      # Frozen extended-pass config (LOG 2026-12-31); any change = new commit + review.
+      BOTS_SHA256: eb8c9650767b7583e49d6e0ec4cd0ca1b0f28925a83d3b3ec7363d489c617f7e
+      PSL_SHA256: 7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041
+      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
     steps:
       - uses: actions/checkout@v4
 
@@ -268,8 +333,45 @@ jobs:
           test "$(cd extractor && python3 -c 'from filelevel_extract import extraction_hash; print(extraction_hash())')" = \
             "3d06fcf75b58806f"
 
+      - name: Verify frozen extended-pass config (extended_batch only)
+        if: ${{ inputs.mode == 'extended_batch' }}
+        run: |
+          set -euo pipefail
+          echo "$BOTS_SHA256  config/bots_frozen.txt" | sha256sum --check --strict
+          echo "$PSL_SHA256  config/public_suffix_list.dat" | sha256sum --check --strict
+          echo "$PROMPT_SHA256  config/label_prompt.txt" | sha256sum --check --strict
+          python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
+
+      - name: Extended pass, one attempt (extended_batch only)
+        if: ${{ inputs.mode == 'extended_batch' }}
+        id: extended
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LABEL_MODEL: ${{ inputs.label_model }}
+          LABEL_ONLY_CIDS: ${{ inputs.label_only_cids }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          label=submit
+          if [ "$LABEL_MODEL" = "none" ]; then label=none; fi
+          extra=()
+          if [ -n "$LABEL_ONLY_CIDS" ]; then extra+=(--label-only-cids "$LABEL_ONLY_CIDS"); fi
+          python3 runner/run_one.py \
+            --item-json "$ITEM_JSON" \
+            --out "out/${{ matrix.repo_key }}" \
+            --list-sha256 "$LIST_SHA256" \
+            --age-recipient "$AGE_RECIPIENT" \
+            --attempts 1 --require-cooked-swh \
+            --extended-batch \
+            --frozen-bots-sha256 "$BOTS_SHA256" \
+            --psl-sha256 "$PSL_SHA256" \
+            --label-prompt-sha256 "$PROMPT_SHA256" \
+            --label "$label" --label-model "$LABEL_MODEL" "${extra[@]}"
+
       - name: HEAD clone or SWH vault fetch, and extract one repo
         id: extract
+        if: ${{ inputs.mode != 'extended_batch' }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -288,13 +390,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-swh-repo' || inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
+          name: ${{ inputs.mode == 'metadata_batch' && 'metadata-swh-repo' || inputs.mode == 'extended_batch' && 'ext-swh-repo' || inputs.mode == 'subject_batch' && 'subject-swh-repo' || 'swh-repo' }}-${{ matrix.repo_key }}-${{ needs.prepare.outputs.list_sha256 }}
           path: out/${{ matrix.repo_key }}
           if-no-files-found: error
           retention-days: 90
 
       - name: Fail job if extraction failed
-        if: steps.extract.outcome != 'success'
+        if: ${{ (inputs.mode == 'extended_batch' && steps.extended.outcome != 'success') || (inputs.mode != 'extended_batch' && steps.extract.outcome != 'success') }}
         run: |
           echo "Extraction failed; see status.json in the uploaded artifact."
           cat "out/${{ matrix.repo_key }}/status.json" || true

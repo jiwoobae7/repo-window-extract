@@ -1118,20 +1118,9 @@ def _age_encrypt_bytes(data, encrypted, age_recipient, plain):
         raise RunFailure("encryption_error", "age produced no output", False)
 
 
-def subject_outputs(item, repo_path, out, age_recipient):
-    """Verify V2 hashes, then write sealed pre+post subject files.
-
-    All entries are verified before any subject file is written.  Only
-    pass/fail booleans and ciphertext hashes leave this function: no
-    recomputed/expected hash values, no post-entry counts or values."""
-    started = time.time()
-    try:
-        records = extract_repo(repo_path)
-    except subprocess.TimeoutExpired:
-        raise RunFailure("timeout", "frozen extractor timed out")
-    except Exception as exc:
-        raise RunFailure("extract_error", f"frozen extractor: {exc}")
-    extract_secs = round(time.time() - started, 2)
+def verify_v2_hashes(item, records):
+    """Per entry: recompute the V2 canonical pre/post hashes and compare with
+    the list expectation.  Returns (checks, prepared); booleans only."""
     checks, prepared = [], []
     for entry in item["entries"]:
         anchor, entry_ym = entry["anchor_id"], entry["entry_ym"]
@@ -1151,6 +1140,24 @@ def subject_outputs(item, repo_path, out, age_recipient):
                        "pre_hash_match": pre_match,
                        "post_hash_match": post_match})
         prepared.append((entry, pre_records, post_records))
+    return checks, prepared
+
+
+def subject_outputs(item, repo_path, out, age_recipient):
+    """Verify V2 hashes, then write sealed pre+post subject files.
+
+    All entries are verified before any subject file is written.  Only
+    pass/fail booleans and ciphertext hashes leave this function: no
+    recomputed/expected hash values, no post-entry counts or values."""
+    started = time.time()
+    try:
+        records = extract_repo(repo_path)
+    except subprocess.TimeoutExpired:
+        raise RunFailure("timeout", "frozen extractor timed out")
+    except Exception as exc:
+        raise RunFailure("extract_error", f"frozen extractor: {exc}")
+    extract_secs = round(time.time() - started, 2)
+    checks, prepared = verify_v2_hashes(item, records)
     if not all(c["pre_hash_match"] and c["post_hash_match"] for c in checks):
         exc = RunFailure(
             "v2_hash_mismatch",
@@ -1179,7 +1186,8 @@ def subject_outputs(item, repo_path, out, age_recipient):
     return manifest_entries, extract_secs
 
 
-def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
+def subject_attempt_once(item, out, token, age_recipient, fetch_timeout,
+                         outputs_fn=None, mode="subject_batch"):
     validate_subject_item(item)
     if not AGE_RECIPIENT_RE.match(age_recipient or ""):
         raise RunFailure("encryption_error",
@@ -1190,7 +1198,7 @@ def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
     clone = out / "_clone"
     status = {
         "repo": item["repo"], "repo_key": item["repo_key"],
-        "mode": "subject_batch",
+        "mode": mode,
         "state_in_list": item.get("state"),
         "git_version": git_version(),
         "rename_flags": RENAME_FLAGS,
@@ -1247,9 +1255,16 @@ def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
                       fetch_mode=("recorded_head_sha_no_tags_full_history"
                                   if status["source_mode"].startswith("github")
                                   else "swh_vault_git_bare_tar"))
-        manifest_entries, extract_secs = subject_outputs(
-            item, repo_path, out, age_recipient)
-        status["extract_secs"] = extract_secs
+        if outputs_fn is None:
+            manifest_entries, extract_secs = subject_outputs(
+                item, repo_path, out, age_recipient)
+            status["extract_secs"] = extract_secs
+        else:
+            started = time.time()
+            manifest_entries, extra = outputs_fn(item, repo_path, out,
+                                                 age_recipient)
+            status["extract_secs"] = round(time.time() - started, 2)
+            status.update(extra)
         status["entries"] = manifest_entries
         status["v2_hashes_match"] = True
     except RunFailure as exc:
@@ -1264,7 +1279,8 @@ def subject_attempt_once(item, out, token, age_recipient, fetch_timeout):
         tar_path = out / "_swh_vault.tar"
         if tar_path.exists():
             tar_path.unlink()
-        for plain in out.glob(".subject_plain_*.csv"):
+        for plain in list(out.glob(".subject_plain_*.csv")) + \
+                list(out.glob(".ext_plain_*")):
             plain.unlink()
     status["clone_deleted"] = not clone.exists()
     return status
@@ -1425,8 +1441,28 @@ def main():
                         help="Appendix AF metadata pass: recorded head_sha, "
                              "pre-entry age/language/non-software only; "
                              "SWH cooked-vault download only, no new cook")
+    parser.add_argument("--extended-batch", action="store_true",
+                        help="extended fields + in-run LLM label submit "
+                             "(reviews 140-150): recorded head_sha, V2 hash "
+                             "check, pre+post extended rows age-encrypted")
+    parser.add_argument("--frozen-bots", default="config/bots_frozen.txt")
+    parser.add_argument("--frozen-bots-sha256", default="")
+    parser.add_argument("--psl", default="config/public_suffix_list.dat")
+    parser.add_argument("--psl-sha256", default="")
+    parser.add_argument("--label-prompt", default="config/label_prompt.txt")
+    parser.add_argument("--label-prompt-sha256", default="")
+    parser.add_argument("--label-model", default="")
+    parser.add_argument("--label", choices=["submit", "none"],
+                        default="submit")
+    parser.add_argument("--label-only-cids", default="",
+                        help="JSON list of custom_ids to resubmit (from "
+                             "collect_summary.json); default all")
     args = parser.parse_args()
     item = json.loads(args.item_json)
+    if args.extended_batch and (args.subject_batch or args.metadata_batch
+                                or args.local_reference
+                                or args.swh_prepare_only):
+        parser.error("--extended-batch cannot combine with other modes")
     if args.require_cooked_swh:
         item["_require_cooked_swh"] = True
     if args.subject_batch and args.local_reference:
@@ -1455,6 +1491,36 @@ def main():
         status.update(mode="subject_batch", subjects_encrypted=True,
                       plaintext_subjects_uploaded=False,
                       recorded_head_sha=item.get("head_sha"))
+    ext_outputs = None
+    if args.extended_batch:
+        status.update(mode="extended_batch", ext_encrypted=True,
+                      plaintext_text_uploaded=False,
+                      recorded_head_sha=item.get("head_sha"))
+        import extended
+        cfg = {"label": args.label, "model": args.label_model}
+        try:
+            cfg["psl"] = extended.load_psl(args.psl, args.psl_sha256)
+            cfg["bot_hashes"] = extended.load_bot_hashes(
+                args.frozen_bots, args.frozen_bots_sha256)
+            raw = Path(args.label_prompt).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != args.label_prompt_sha256:
+                raise ValueError("label prompt sha256 mismatch")
+            cfg["prompt"], cfg["prompt_sha256"] = raw.decode(), \
+                args.label_prompt_sha256
+            if args.label_only_cids:
+                cfg["only_cids"] = set(json.loads(args.label_only_cids))
+            if args.label == "submit":
+                if args.label_model not in extended.MODEL_SETTINGS:
+                    raise ValueError("label model not frozen")
+                if not os.environ.get("ANTHROPIC_API_KEY"):
+                    raise ValueError("ANTHROPIC_API_KEY secret missing")
+        except (OSError, ValueError) as exc:
+            parser.error(f"extended config: {exc}")
+        mod = sys.modules[__name__]
+
+        def ext_outputs(item_, repo_path, out_, recipient):
+            return extended.extended_outputs(mod, item_, repo_path, out_,
+                                             recipient, cfg)
     if args.metadata_batch:
         status.update(mode="metadata_batch", pre_entry_only=True,
                       post_entry_values_written=False,
@@ -1508,6 +1574,12 @@ def main():
                 result = subject_attempt_once(item, out, token,
                                               args.age_recipient,
                                               args.fetch_timeout)
+            elif args.extended_batch:
+                result = subject_attempt_once(item, out, token,
+                                              args.age_recipient,
+                                              args.fetch_timeout,
+                                              outputs_fn=ext_outputs,
+                                              mode="extended_batch")
             else:
                 result = attempt_once(item, out, token, args.age_recipient,
                                       args.local_reference, args.fetch_timeout)
@@ -1540,7 +1612,8 @@ def main():
             if tar_path.exists():
                 tar_path.unlink()
             for plain in list(out.glob(".subject_plain_*.csv")) + \
-                    list(out.glob(".post_plain_*.csv")):
+                    list(out.glob(".post_plain_*.csv")) + \
+                    list(out.glob(".ext_plain_*")):
                 plain.unlink()
             status["clone_deleted"] = not clone.exists()
     status["local_reference_hash_only"] = bool(args.local_reference)
@@ -1567,6 +1640,16 @@ def main():
                 f"first_nonmerge_commit_month_preentry="
                 f"{e.get('first_nonmerge_commit_month_preentry')} "
                 f"age_months_at_entry={e.get('age_months_at_entry')}")
+    elif args.extended_batch:
+        log_lines[1] = "plaintext_text_written_to_artifact=false"
+        log_lines[2] = ("sealed: pre and post extended CSVs and the label "
+                        "custom map age-encrypted; temporary plaintext "
+                        "deleted immediately; batch ids only in plain")
+        for e in status.get("entries", []):
+            log_lines.append(
+                f"anchor={e['anchor_id']} "
+                f"pre_hash_match={e.get('pre_hash_match')} "
+                f"post_hash_match={e.get('post_hash_match')}")
     elif args.subject_batch:
         log_lines[1] = "plaintext_subjects_written_to_artifact=false"
         log_lines[2] = ("sealed: pre and post subject CSVs age-encrypted; "
@@ -1617,6 +1700,18 @@ def main():
             "plaintext_subjects_uploaded": False,
             "clone_deleted": status.get("clone_deleted")}
            if args.subject_batch else {}),
+        **({"mode": "extended_batch",
+            "recorded_head_sha": status.get("recorded_head_sha"),
+            "v2_hashes_match": status.get("v2_hashes_match"),
+            "ext_encrypted": True,
+            "plaintext_text_uploaded": False,
+            "label_mode": status.get("label_mode"),
+            "label_batches": status.get("label_batches"),
+            "model": status.get("model"),
+            "prompt_sha256": status.get("prompt_sha256"),
+            "custom_map_file_sha256": status.get("custom_map_file_sha256"),
+            "clone_deleted": status.get("clone_deleted")}
+           if args.extended_batch else {}),
     }, indent=2, sort_keys=True) + "\n")
     write_checksums(out)
     print(json.dumps({k: status.get(k) for k in

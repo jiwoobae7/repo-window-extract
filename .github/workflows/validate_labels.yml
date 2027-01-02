@@ -1,0 +1,47 @@
+name: Validate labels
+
+# Validation run (LOG 2026-12-31): both frozen models on the 30 hand-coded
+# PRE-entry commits (config/validation_commits.jsonl: blind_id, repo, sha
+# only), synchronous calls, frozen prompt.  Output is plain: pre-entry,
+# public commits, labels only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      validation_approved:
+        description: "Jiwoo approved spending on the validation run (LOG)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PROMPT_SHA256: 4756b5f1e14fe7994ad118632e66bf18266e54d4c955d41cd4e0bcd091cd8bf0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gate
+        run: test "${{ inputs.validation_approved }}" = "true"
+      - name: Verify prompt and install SDK
+        run: |
+          set -euo pipefail
+          echo "$PROMPT_SHA256  config/label_prompt.txt" | sha256sum --check --strict
+          python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
+      - name: Label the validation commits with both models
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 runner/validate_labels.py --prompt-sha256 "$PROMPT_SHA256" --out validation_labels.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validation-labels
+          path: validation_labels.json
+          if-no-files-found: error
+          retention-days: 90

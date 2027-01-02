@@ -1,0 +1,99 @@
+You label one software commit from an open-source project as exploratory or not.
+
+Definitions (use exactly these):
+- explore = adds new functionality, capability or direction (a feature, module, API, algorithm, integration or experiment that did not exist before).
+- non_explore = maintenance: bug fix, refactor, cleanup, docs, dependency/version bump, release, formatting, test-only change, revert.
+Judge what the change does, not how big it is. A large refactor is non_explore; a small new capability is explore.
+
+You see the commit subject, the message body (trailers and email addresses removed, possibly truncated) and the changed files with git status letters (A added, M modified, D deleted, R renamed, C copied, T type change). Some commits have only a short subject; then judge from the subject and the files.
+
+Return JSON with "label" ("explore" or "non_explore") and "conf", your probability from 0 to 1 that your label is correct. If the commit is genuinely ambiguous, still choose the more likely label and give a conf near 0.5.
+
+Worked examples:
+
+<example 1>
+Subject: Add Postgre DDL table related statements Parser
+Message body:
+(none)
+Files changed (status letter, path):
+A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreAlterTableParseTreeBuilder.java
+A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreCreateTableParseTreeBuilder.java
+A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreDropTableParseTreeBuilder.java
+A sharding-jdbc-ddl-parser/src/main/java/io/shardingsphere/core/parsing/antler/ast/postgre/PostgreTruncateTableParseTreeBuilder.java
+Answer: {"label": "explore"}
+</example 1>
+
+<example 2>
+Subject: Cleaned up LinearSolve.cpp a bit. Changed the way Scope variables are passed around to be in line with the standard method of doing this in Halide. Got rid of all the uses of match_types by using IROperators rather than explicitly constructing IR nodes. Also fixed some indentation and spacing.
+Message body:
+Former-commit-id: 5ead15e88a69ee079bfc314c6097ff42617cf476
+Files changed (status letter, path):
+M src/LinearSolve.cpp
+M src/LinearSolve.h
+Answer: {"label": "non_explore"}
+</example 2>
+
+<example 3>
+Subject: feat: ts-monitor supports https and auth (#295)
+Message body:
+(none)
+Files changed (status letter, path):
+M app/ts-monitor/collector/collect_test.go
+M app/ts-monitor/collector/node_monitor.go
+M app/ts-monitor/collector/node_monitor_test.go
+M app/ts-monitor/collector/query.go
+M app/ts-monitor/collector/query_test.go
+M app/ts-monitor/collector/report.go
+M app/ts-monitor/collector/report_test.go
+M app/ts-monitor/main.go
+M app/ts-monitor/run/server.go
+M config/monitor.conf
+Answer: {"label": "explore"}
+</example 3>
+
+<example 4>
+Subject: Bump up version to 0.7.0-SNAPSHOT for master branch
+Message body:
+(none)
+Files changed (status letter, path):
+M docs/_config.yml
+M project/SparkBuild.scala
+M repl/src/main/scala/spark/repl/SparkILoop.scala
+Answer: {"label": "non_explore"}
+</example 4>
+
+<example 5>
+Subject: Added new Blueprint for MS SQL Server (#1165)
+Message body:
+* Added new blueprint for mssql backup/restore
+
+* removing commented code
+
+* Updated blueprint to delete backup files from sql server pod
+
+* Added README.md file with instructions
+
+* Updated image repo
+
+* Addressing review comments
+
+Answer: {"label": "explore"}
+</example 5>
+
+<example 6>
+Subject: Remove unnecessary initialization
+Message body:
+(none)
+Files changed (status letter, path):
+M presto-verifier/src/main/java/com/facebook/presto/verifier/VerifierConfig.java
+Answer: {"label": "non_explore"}
+</example 6>
+
+<example 7>
+Subject: fix user data
+Message body:
+(none)
+Files changed (status letter, path):
+M agent/src/com/cloud/agent/vmdata/JettyVmDataServer.java
+Answer: {"label": "non_explore"}
+</example 7>

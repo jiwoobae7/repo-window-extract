@@ -311,7 +311,16 @@ def main():
                      "df -h", "--attempts 2", "repos/repilot.jsonl",
                      "3d06fcf75b58806f", "--repilot-passed"):
         assert required in workflow, required
-    assert workflow.count("secrets.") == workflow.count("secrets.GITHUB_TOKEN") == 2
+    # Only two secrets ever: the built-in token (2 jobs) and, from review
+    # 151, ANTHROPIC_API_KEY, which may appear only in the extended_batch
+    # label step (2 jobs) and only as that step's env.
+    assert workflow.count("secrets.GITHUB_TOKEN") == 2
+    assert workflow.count("secrets.ANTHROPIC_API_KEY") == 2
+    assert workflow.count("secrets.") == 4
+    for block in workflow.split("      - name: ")[1:]:
+        if "secrets.ANTHROPIC_API_KEY" in block:
+            assert block.startswith("Extended pass, one attempt"), block[:60]
+            assert "inputs.mode == 'extended_batch'" in block
 
     # Batch guards must fail closed; pilot cap is 10 incl. gone/SWH.
     for argv in (["--mode", "batch", "--list", "repos/repilot.jsonl"],

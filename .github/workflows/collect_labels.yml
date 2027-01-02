@@ -1,0 +1,65 @@
+name: Collect labels
+
+# Job B (LOG 2026-12-31): collect Message Batches results for one
+# extended_batch run.  No checkout of any project repository, no clone,
+# no decryption: per-repo results are age-encrypted; the plain summary
+# holds totals over all repos and opaque ids to resubmit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run id of the extended_batch run whose batches to collect"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+    steps:
+      - uses: actions/checkout@v4   # this runner repository only
+
+      - name: Install age v1.4.0 (official release, pinned checksum) and SDK
+        env:
+          AGE_VERSION: v1.4.0
+          AGE_TARBALL: age-v1.4.0-linux-amd64.tar.gz
+          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "/tmp/$AGE_TARBALL" \
+            "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_TARBALL"
+          echo "$AGE_SHA256  /tmp/$AGE_TARBALL" | sha256sum --check --strict
+          tar -xzf "/tmp/$AGE_TARBALL" -C /tmp
+          sudo install -m 0755 /tmp/age/age /usr/local/bin/age
+          test "$(age --version)" = "v1.4.0"
+          python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
+
+      - name: Download batch-id state of the source run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: ext-*
+          path: artifacts
+
+      - name: Collect (no decryption)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 runner/collect_labels.py --artifacts artifacts --out labels_out \
+            --age-recipient "$AGE_RECIPIENT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labels-${{ inputs.source_run_id }}
+          path: labels_out
+          if-no-files-found: error
+          retention-days: 90

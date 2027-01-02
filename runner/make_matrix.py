@@ -116,7 +116,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode",
                         choices=("pilot", "batch", "swh_prepare",
-                                 "subject_batch", "metadata_batch"),
+                                 "subject_batch", "metadata_batch",
+                                 "extended_batch"),
                         required=True)
     parser.add_argument("--list", required=True)
     parser.add_argument("--expected-sha256", default="")
@@ -130,11 +131,15 @@ def main():
     parser.add_argument("--metadata-approved", action="store_true",
                         help="metadata_batch only: Appendix AF metadata "
                              "pass approved (LOG 2026-12-25)")
+    parser.add_argument("--extended-approved", action="store_true",
+                        help="extended_batch only: Jiwoo approved the locked "
+                             "list sha256 and the frozen prompt (LOG)")
     args = parser.parse_args()
 
     if args.offset < 0 or not (1 <= args.limit <= 256):
         fail("offset must be >=0 and limit must be 1..256")
-    items, digest = load_list(args.list, subject=args.mode == "subject_batch",
+    items, digest = load_list(args.list, subject=args.mode in (
+                                  "subject_batch", "extended_batch"),
                              metadata=args.mode == "metadata_batch")
     if args.expected_sha256 and args.expected_sha256.lower() != digest:
         fail(f"list SHA-256 mismatch: {digest} != {args.expected_sha256}")
@@ -156,6 +161,8 @@ def main():
                 fail("batch blocked: re-pilot not passed/approved")
             if not args.k_approved:
                 fail("batch blocked: k/minimum not approved")
+        if args.mode == "extended_batch" and not args.extended_approved:
+            fail("extended_batch blocked: list/prompt not approved")
         if args.mode == "subject_batch" and not args.subject_approved:
             fail("subject_batch blocked: subject-only pass not approved")
         if args.mode == "metadata_batch" and not args.metadata_approved:
