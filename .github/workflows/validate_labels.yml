@@ -74,6 +74,7 @@ jobs:
             --prompt-sha256 "$PROMPT_SHA256" \
             --psl-sha256 "$PSL_SHA256" --frozen-bots-sha256 "$BOTS_SHA256" \
             --models "$models" --age-recipient "$AGE_RECIPIENT" \
+            --workers 12 --clone-workers 8 \
             --out "labels_${RUN_KIND}.jsonl.age"
       - uses: actions/upload-artifact@v4
         with:

@@ -31,7 +31,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -114,6 +116,16 @@ def repo_rows(repo, commits, workdir, psl, bot_hashes, clone_fn):
         shutil.rmtree(dest.parent, ignore_errors=True)
 
 
+T0 = time.time()
+
+
+def progress(stage, done, total, **counts):
+    """Counts and elapsed time only: never ids, repos, shas or text."""
+    extra = " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"[{time.strftime('%H:%M:%S', time.gmtime())}Z +{(time.time() - T0) / 60:.1f}m] "
+          f"{stage} {done}/{total} {extra}".rstrip(), flush=True)
+
+
 def label_one(client, model, prompt, text):
     params = extended.request_params(model, prompt, text)
     try:
@@ -161,12 +173,18 @@ def main(argv=None, client=None, clone_fn=clone):
     for c in commits:
         by_repo.setdefault(c["repo"], []).append(c)
     rows, jobs = {}, []
+    repos = sorted(by_repo)
+    progress("clone", 0, len(repos))
     with tempfile.TemporaryDirectory() as work, \
             ThreadPoolExecutor(max_workers=max(1, args.clone_workers)) as ex:
-        for part in ex.map(lambda r: repo_rows(r, by_repo[r], work, psl,
-                                                 bots, clone_fn),
-                           sorted(by_repo)):
+        futs = [ex.submit(repo_rows, r, by_repo[r], work, psl, bots, clone_fn)
+                for r in repos]
+        bad = 0
+        for n, f in enumerate(as_completed(futs), 1):
+            part = f.result()
+            bad += any(isinstance(v, str) for v in part.values())
             rows.update(part)
+            progress("clone", n, len(repos), repos_with_problems=bad)
     for c in commits:
         r = rows[c["id"]]
         for model in models:
@@ -186,8 +204,21 @@ def main(argv=None, client=None, clone_fn=clone):
                 "llm_input_sha256": extended.sha256_text(text),
                 "bot_flag": r["bot_flag"]}
 
+    lock, state = threading.Lock(), {"n": 0, "ok": 0}
+    step = max(1, len(jobs) // 40)
+
+    def run_counted(job):
+        o = run(job)
+        with lock:
+            state["n"] += 1
+            state["ok"] += o["status"] == "ok"
+            if state["n"] % step == 0 or state["n"] == len(jobs):
+                progress("label", state["n"], len(jobs), ok=state["ok"])
+        return o
+
+    progress("label", 0, len(jobs))
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        out = list(ex.map(run, jobs))
+        out = list(ex.map(run_counted, jobs))
     seal(("".join(json.dumps(o, sort_keys=True) + "\n" for o in out))
          .encode(), Path(args.out), args.age_recipient)
     summary = {"commits": len(commits), "rows": len(out), "status": {},
