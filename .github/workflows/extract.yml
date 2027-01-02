@@ -55,10 +55,11 @@ on:
         type: boolean
         default: false
       label_submit:
-        description: "Extended_batch only: submit labels (model fixed: claude-haiku-5-5, LOG review 152); false = extraction only, no spend"
+        description: "Extended_batch only: label stage to submit (model fixed: claude-haiku-5-5). none = extraction only, no spend; pre = sampled commits in any entry's pre window (pre-trend gate first, LOG 2026-12-30); post = the rest; all = both"
         required: true
-        type: boolean
-        default: false
+        type: choice
+        options: [none, pre, post, all]
+        default: none
       label_only_cids_sha256:
         description: "Extended_batch targeted run only: sha256 of config/label_only_cids.json ({repo_key: [custom_id]})"
         required: false
@@ -219,8 +220,12 @@ jobs:
           set -euo pipefail
           mkdir -p out
           label=none
-          if [ "$LABEL_SUBMIT" = "true" ]; then label=submit; fi
-          extra=()
+          case "$LABEL_SUBMIT" in
+            none) ;;
+            pre|post|all) label=submit ;;
+            *) echo "bad label_submit: $LABEL_SUBMIT" >&2; exit 1 ;;
+          esac
+          extra=(--label-stage "$LABEL_SUBMIT")
           if [ -n "$ONLY_CIDS_SHA256" ]; then
             extra+=(--label-only-cids-file config/label_only_cids.json --label-only-cids-sha256 "$ONLY_CIDS_SHA256")
           fi
@@ -367,8 +372,12 @@ jobs:
           set -euo pipefail
           mkdir -p out
           label=none
-          if [ "$LABEL_SUBMIT" = "true" ]; then label=submit; fi
-          extra=()
+          case "$LABEL_SUBMIT" in
+            none) ;;
+            pre|post|all) label=submit ;;
+            *) echo "bad label_submit: $LABEL_SUBMIT" >&2; exit 1 ;;
+          esac
+          extra=(--label-stage "$LABEL_SUBMIT")
           if [ -n "$ONLY_CIDS_SHA256" ]; then
             extra+=(--label-only-cids-file config/label_only_cids.json --label-only-cids-sha256 "$ONLY_CIDS_SHA256")
           fi

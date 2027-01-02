@@ -582,7 +582,7 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
     month = {r["sha"]: r["month"] for r in records}
     rows = {s: ext_row(s, month[s], meta[s], totals[s], cfg["psl"],
                        cfg["bot_hashes"]) for s in v2_shas}
-    manifest_entries, union = [], set()
+    manifest_entries, union, pre_shas = [], set(), set()
     for (entry, pre_records, post_records), check in zip(prepared, checks):
         anchor = entry["anchor_id"]
         entry_out = dict(check)
@@ -596,17 +596,31 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
             entry_out[f"ext_{label}_file"] = f"ext_{label}/{enc.name}"
             entry_out[f"ext_{label}_file_sha256"] = ro.sha256_file(enc)
             union.update(r["sha"] for r in recs)
+            if label == "pre":
+                pre_shas.update(r["sha"] for r in recs)
         manifest_entries.append(entry_out)
     label_out = {"label_mode": cfg["label"]}
     if cfg["label"] == "submit":
+        # Sample first over the whole union, then split by stage, so the
+        # selection (and every custom_id) is the same whichever stage runs.
         selected, frame = sample_rows([rows[s] for s in sorted(union)],
                                       cfg.get("sample_cap", SAMPLE_CAP))
+        stage = cfg.get("stage", "all")
+        n_sampled = len(selected)
+        if stage == "pre":
+            selected = [r for r in selected if r["sha"] in pre_shas]
+        elif stage == "post":
+            selected = [r for r in selected if r["sha"] not in pre_shas]
+        elif stage != "all":
+            raise ro.RunFailure("config_error", f"bad label stage {stage!r}",
+                                retryable=False)
         requests, cmap = build_requests(
             item["repo_key"], selected, cfg["model"], cfg["prompt"],
             calls=tuple(cfg.get("calls", ("full",))),
             only_cids=cfg.get("only_cids"))
         cmap["_frame"] = {"cap": cfg.get("sample_cap", SAMPLE_CAP),
                           "salt": SAMPLE_SALT, "unit": "repo x calendar quarter",
+                          "stage": stage, "n_sampled_all_stages": n_sampled,
                           "months": frame}
         if cfg.get("only_cids") is not None:
             missing = len(cfg["only_cids"]) - len(requests)
@@ -640,6 +654,7 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
                 f"{name} after {len(ids)} batch(es); ids kept in "
                 "labels/batches.json", retryable=False)
         label_out.update(label_requests=len(requests),
+                         label_stage=stage, sampled_all_stages=n_sampled,
                          sample_cap=cfg.get("sample_cap", SAMPLE_CAP),
                          sample_salt=SAMPLE_SALT,
                          union_commits=len(union),

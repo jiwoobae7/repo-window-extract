@@ -331,6 +331,37 @@ def main():
     except run_one.RunFailure as exc:
         assert exc.reason == "config_error"
 
+    # label stages: pre and post are disjoint, together equal "all", same ids
+    pre_want = set()
+    for ent in item["entries"]:
+        months = run_one.month_set(run_one.add_months(ent["entry_ym"], -24),
+                                   run_one.add_months(ent["entry_ym"], -1))
+        pre_want |= {s for s, r in v2.items() if r["month"] in months}
+    all_ids = {r["custom_id"] for r in reqs}
+    staged = {}
+    for stage in ("pre", "post"):
+        o = tmp / f"out_stage_{stage}"
+        o.mkdir()
+        cs = FakeClient()
+        _, lo = extended.extended_outputs(run_one, item, repo, o, recipient,
+                                          dict(cfg, stage=stage), client=cs)
+        staged[stage] = {r["custom_id"] for r in cs.messages.batches.calls[0]}
+        m = json.loads(decrypt(o / "labels" / "custom_map.json.age", key))
+        fr = m.pop("_frame")
+        assert fr["stage"] == stage and fr["months"] == frame["months"]
+        assert fr["n_sampled_all_stages"] == len(all_ids) == lo["sampled_all_stages"]
+        shas = {v["sha"] for v in m.values()}
+        assert (shas <= pre_want) if stage == "pre" else not (shas & pre_want)
+    assert staged["pre"] and staged["post"], "synthetic repo should hit both stages"
+    assert not (staged["pre"] & staged["post"]) and staged["pre"] | staged["post"] == all_ids
+    (tmp / "out_bad").mkdir()
+    try:
+        extended.extended_outputs(run_one, item, repo, tmp / "out_bad", recipient,
+                                  dict(cfg, stage="everything"), client=FakeClient())
+        raise AssertionError("bad stage accepted")
+    except run_one.RunFailure as exc:
+        assert exc.reason == "config_error" and "stage" in str(exc)
+
     # validation input == main-pass input, byte for byte (defect 7)
     import validate_labels
     vlist = tmp / "vlist.jsonl"

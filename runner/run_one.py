@@ -1458,7 +1458,13 @@ def main():
                         help="JSON {repo_key: [custom_id]} for a targeted "
                              "(re)submit; each repo takes only its own ids")
     parser.add_argument("--label-only-cids-sha256", default="")
+    parser.add_argument("--label-stage", choices=["none", "pre", "post", "all"],
+                        default="all",
+                        help="which sampled commits to submit: pre = in any "
+                             "entry's pre window; post = the rest")
     args = parser.parse_args()
+    if (args.label == "submit") != (args.label_stage != "none"):
+        parser.error("--label-stage none goes with --label none, and only then")
     item = json.loads(args.item_json)
     if args.extended_batch and (args.subject_batch or args.metadata_batch
                                 or args.local_reference
@@ -1498,7 +1504,8 @@ def main():
                       plaintext_text_uploaded=False,
                       recorded_head_sha=item.get("head_sha"))
         import extended
-        cfg = {"label": args.label, "model": args.label_model}
+        cfg = {"label": args.label, "model": args.label_model,
+               "stage": args.label_stage}
         try:
             cfg["psl"] = extended.load_psl(args.psl, args.psl_sha256)
             cfg["bot_hashes"] = extended.load_bot_hashes(
