@@ -42,15 +42,17 @@ from collect_labels import AGE_RECIPIENT_RE, parse_message, seal, \
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GIT_ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
-               GIT_OPTIONAL_LOCKS="0")
+               GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
+# Per-repo clone cap (report 2027-01-02_04): one slow repo is recorded
+# clone_failed instead of eating the job's time budget.
+CLONE_TIMEOUT = 600
 
 
 def clone(repo, dest):
     subprocess.run(
         ["git", *extended.GIT_HARDENING, "clone", "--quiet", "--bare",
          "--filter=blob:none", f"https://github.com/{repo}.git", str(dest)],
-        check=True, capture_output=True, timeout=extended.GIT_TIMEOUT,
-        env=GIT_ENV)
+        check=True, capture_output=True, timeout=CLONE_TIMEOUT, env=GIT_ENV)
 
 
 def present(repo_path, shas):
@@ -86,7 +88,7 @@ def load_commits(path):
 
 def repo_rows(repo, commits, workdir, psl, bot_hashes, clone_fn):
     """{id: ext_row or status string} for one repo's listed commits."""
-    dest = Path(workdir) / "clone.git"
+    dest = Path(tempfile.mkdtemp(dir=workdir)) / "clone.git"
     try:
         clone_fn(repo, dest)
     except Exception:
@@ -109,7 +111,7 @@ def repo_rows(repo, commits, workdir, psl, bot_hashes, clone_fn):
                     bot_hashes)
         return out
     finally:
-        shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(dest.parent, ignore_errors=True)
 
 
 def label_one(client, model, prompt, text):
@@ -134,6 +136,7 @@ def main(argv=None, client=None, clone_fn=clone):
     ap.add_argument("--frozen-bots-sha256", required=True)
     ap.add_argument("--models", required=True)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--clone-workers", type=int, default=6)
     ap.add_argument("--age-recipient", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
@@ -158,10 +161,12 @@ def main(argv=None, client=None, clone_fn=clone):
     for c in commits:
         by_repo.setdefault(c["repo"], []).append(c)
     rows, jobs = {}, []
-    with tempfile.TemporaryDirectory() as work:
-        for repo in sorted(by_repo):
-            rows.update(repo_rows(repo, by_repo[repo], work, psl, bots,
-                                  clone_fn))
+    with tempfile.TemporaryDirectory() as work, \
+            ThreadPoolExecutor(max_workers=max(1, args.clone_workers)) as ex:
+        for part in ex.map(lambda r: repo_rows(r, by_repo[r], work, psl,
+                                                 bots, clone_fn),
+                           sorted(by_repo)):
+            rows.update(part)
     for c in commits:
         r = rows[c["id"]]
         for model in models:
