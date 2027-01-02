@@ -489,32 +489,41 @@ def quarter_of(month):
 
 
 def sample_rows(rows, cap=SAMPLE_CAP):
-    """(selected rows, frame {quarter: [n_nonbot, n_selected, n_bot]})."""
+    """(selected rows, frame {YYYY-MM: [n_nonbot, n_selected, n_bot]}).
+
+    Selection is per repo x calendar quarter (one sample shared by every
+    entry of the repo).  The frame is kept per calendar MONTH so that the
+    weights of any month-aligned window (each entry's pre/post, rq cells,
+    quarters split by an entry month) can be rebuilt: within a quarter the
+    selection is a fixed-size random subset, so any month subset of it is a
+    random subsample of that subset (post-stratified ratio estimator)."""
     byq, frame = {}, {}
     for r in rows:
-        q = quarter_of(r["month"])
-        f = frame.setdefault(q, [0, 0, 0])
+        f = frame.setdefault(r["month"], [0, 0, 0])
         if int(r["bot_flag"]):
             f[2] += 1
             continue
         f[0] += 1
-        byq.setdefault(q, []).append(r)
+        byq.setdefault(quarter_of(r["month"]), []).append(r)
     out = []
     for q in sorted(byq):
         rs = byq[q]
         if len(rs) > cap:
             rs = sorted(rs, key=lambda r: sha256_text(
                 f"{SAMPLE_SALT}|{r['sha']}"))[:cap]
-        frame[q][1] = len(rs)
+        for r in rs:
+            frame[r["month"]][1] += 1
         out.extend(rs)
-    return sorted(out, key=lambda r: r["sha"]), frame
+    return sorted(out, key=lambda r: r["sha"]), dict(sorted(frame.items()))
 
 
 def build_requests(repo_key, rows, model, prompt, calls=CALLS,
                    only_cids=None):
-    """rows: unique ext rows for the union window.  Returns (requests,
-    custom_map).  Every row is labelled, bots included.  only_cids: a
-    targeted resubmit of ids that came back errored/expired (Job B)."""
+    """rows: the rows to label (the caller passes sample_rows' selection:
+    non-bot, cap per repo-quarter).  Returns (requests, custom_map).
+    only_cids: a targeted resubmit of ids that came back errored/expired
+    (Job B); those ids must come from the sealed custom_map of the same
+    repo, so they are always sampled ids.  Any other id is refused."""
     requests, cmap = [], {}
     for row in rows:
         for call in calls:
@@ -597,7 +606,8 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
             calls=tuple(cfg.get("calls", ("full",))),
             only_cids=cfg.get("only_cids"))
         cmap["_frame"] = {"cap": cfg.get("sample_cap", SAMPLE_CAP),
-                          "salt": SAMPLE_SALT, "quarters": frame}
+                          "salt": SAMPLE_SALT, "unit": "repo x calendar quarter",
+                          "months": frame}
         if cfg.get("only_cids") is not None:
             missing = len(cfg["only_cids"]) - len(requests)
             if missing:
@@ -630,6 +640,8 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
                 f"{name} after {len(ids)} batch(es); ids kept in "
                 "labels/batches.json", retryable=False)
         label_out.update(label_requests=len(requests),
+                         sample_cap=cfg.get("sample_cap", SAMPLE_CAP),
+                         sample_salt=SAMPLE_SALT,
                          union_commits=len(union),
                          nonbot_commits=sum(f[0] for f in frame.values()),
                          label_batches=len(ids),

@@ -268,9 +268,10 @@ def main():
     reqs = client.messages.batches.calls[0]
     frame = cmap.pop("_frame")
     assert frame["cap"] == extended.SAMPLE_CAP and frame["salt"] == extended.SAMPLE_SALT
-    q = frame["quarters"]
+    q = frame["months"]
     assert sum(v[0] + v[2] for v in q.values()) == len(seen)       # frame covers every commit
-    assert all(v[1] == min(v[0], extended.SAMPLE_CAP) for v in q.values())
+    assert all(v[1] <= v[0] for v in q.values())
+    assert label_out["sample_cap"] == 100 and label_out["sample_salt"] == extended.SAMPLE_SALT
     assert len(reqs) == len(cmap) == sum(v[1] for v in q.values())  # one `full` call per sampled commit
     assert {v["call"] for v in cmap.values()} == {"full"}
     assert {v["sha"] for v in cmap.values()} <= seen
@@ -431,13 +432,17 @@ def test_sampling():
     sel, frame = extended.sample_rows(rows, cap=100)
     sel2, frame2 = extended.sample_rows(list(reversed(rows)), cap=100)
     assert [r["sha"] for r in sel] == [r["sha"] for r in sel2] and frame == frame2  # order-free
-    assert set(frame) == {"2020Q1", "2020Q2"}
-    for qq, (n, k, b) in frame.items():
+    assert set(frame) == {"2020-0%d" % m for m in range(1, 7)}
+    for qq in ("2020Q1", "2020Q2"):
+        ms = [m for m in frame if extended.quarter_of(m) == qq]
+        n = sum(frame[m][0] for m in ms); k = sum(frame[m][1] for m in ms)
         assert k == min(n, 100)
-        assert n + b == sum(1 for r in rows if extended.quarter_of(r["month"]) == qq)
+        assert n + sum(frame[m][2] for m in ms) == sum(1 for r in rows if extended.quarter_of(r["month"]) == qq)
+    for m, (n, k, b) in frame.items():   # month counts agree with the selection
+        assert k == sum(1 for r in sel if r["month"] == m) and k <= n
     assert not any(r["bot_flag"] == "1" for r in sel)
     # the chosen ones are exactly the lowest salted hashes in each quarter
-    for qq in frame:
+    for qq in ("2020Q1", "2020Q2"):
         pool = [r for r in rows if extended.quarter_of(r["month"]) == qq and r["bot_flag"] == "0"]
         want = sorted(pool, key=lambda r: extended.sha256_text(f"{extended.SAMPLE_SALT}|{r['sha']}"))[:100]
         assert {r["sha"] for r in want} == {r["sha"] for r in sel if extended.quarter_of(r["month"]) == qq}
