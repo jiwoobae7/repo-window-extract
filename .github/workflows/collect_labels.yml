@@ -41,13 +41,30 @@ jobs:
           test "$(age --version)" = "v1.4.0"
           python3 -m pip install --quiet --disable-pip-version-check "anthropic==2.25.0"
 
-      - name: Download batch-id state of the source run
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ inputs.source_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: batches-*
-          path: artifacts
+      # actions/download-artifact@v4 lists only the first 200 artifacts of a
+      # run (chunk-1 collect, 2027-01-02: 198 of 230 repos).  Download every
+      # batches-* artifact via the paginated API and refuse on any count gap.
+      - name: Download batch-id state of the source run (all pages, counted)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "bad run id" >&2; exit 1; }
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=100" \
+            -q '.artifacts[] | select(.name | startswith("batches-")) | select(.expired | not) | [.id, .name] | @tsv' > want.tsv
+          mkdir -p artifacts
+          while IFS=$'\t' read -r id name; do
+            [[ "$name" =~ ^batches-ext-(swh-)?[0-9]+-[0-9a-f]{64}$ ]] || { echo "unexpected artifact name" >&2; exit 1; }
+            mkdir -p "artifacts/$name"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "artifacts/$name.zip"
+            unzip -q -o "artifacts/$name.zip" -d "artifacts/$name"
+            rm -f "artifacts/$name.zip"
+          done < want.tsv
+          want=$(wc -l < want.tsv)
+          got=$(find artifacts -mindepth 2 -maxdepth 2 -name batches.json | wc -l)
+          echo "batch-id artifacts: listed=$want downloaded=$got"
+          [ "$want" -gt 0 ] && [ "$want" -eq "$got" ] || { echo "artifact count mismatch" >&2; exit 1; }
 
       - name: Collect (no decryption)
         env:
