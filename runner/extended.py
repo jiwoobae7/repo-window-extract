@@ -449,8 +449,10 @@ def request_params(model, prompt, text):
         raise ValueError(f"model {model!r} not frozen")
     return {
         "model": model, "max_tokens": MAX_TOKENS,
+        # 1-hour TTL: batch requests can start more than 5 minutes apart
+        # (LOG 2027-01-02, cost cut; no change to prompt or labels).
         "system": [{"type": "text", "text": prompt,
-                    "cache_control": {"type": "ephemeral"}}],
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
         "messages": [{"role": "user", "content": text}],
         "output_config": {"effort": "low",
                           "format": {"type": "json_schema",
@@ -471,6 +473,41 @@ def split_requests(requests):
         size += n
     if chunk:
         yield chunk
+
+
+# Sampling within repo x calendar quarter (LOG 2027-01-02): non-bot commits
+# only; all of them when a quarter has <= SAMPLE_CAP, else the SAMPLE_CAP
+# commits with the lowest sha256(SAMPLE_SALT|sha).  Deterministic and
+# content-blind; the frame (counts per quarter) is kept for HT weights.
+SAMPLE_CAP = 100
+SAMPLE_SALT = "rwe-label-sample-v1"
+
+
+def quarter_of(month):
+    y, m = month.split("-")
+    return f"{y}Q{(int(m) - 1) // 3 + 1}"
+
+
+def sample_rows(rows, cap=SAMPLE_CAP):
+    """(selected rows, frame {quarter: [n_nonbot, n_selected, n_bot]})."""
+    byq, frame = {}, {}
+    for r in rows:
+        q = quarter_of(r["month"])
+        f = frame.setdefault(q, [0, 0, 0])
+        if int(r["bot_flag"]):
+            f[2] += 1
+            continue
+        f[0] += 1
+        byq.setdefault(q, []).append(r)
+    out = []
+    for q in sorted(byq):
+        rs = byq[q]
+        if len(rs) > cap:
+            rs = sorted(rs, key=lambda r: sha256_text(
+                f"{SAMPLE_SALT}|{r['sha']}"))[:cap]
+        frame[q][1] = len(rs)
+        out.extend(rs)
+    return sorted(out, key=lambda r: r["sha"]), frame
 
 
 def build_requests(repo_key, rows, model, prompt, calls=CALLS,
@@ -553,9 +590,14 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
         manifest_entries.append(entry_out)
     label_out = {"label_mode": cfg["label"]}
     if cfg["label"] == "submit":
+        selected, frame = sample_rows([rows[s] for s in sorted(union)],
+                                      cfg.get("sample_cap", SAMPLE_CAP))
         requests, cmap = build_requests(
-            item["repo_key"], [rows[s] for s in sorted(union)],
-            cfg["model"], cfg["prompt"], only_cids=cfg.get("only_cids"))
+            item["repo_key"], selected, cfg["model"], cfg["prompt"],
+            calls=tuple(cfg.get("calls", ("full",))),
+            only_cids=cfg.get("only_cids"))
+        cmap["_frame"] = {"cap": cfg.get("sample_cap", SAMPLE_CAP),
+                          "salt": SAMPLE_SALT, "quarters": frame}
         if cfg.get("only_cids") is not None:
             missing = len(cfg["only_cids"]) - len(requests)
             if missing:
@@ -587,7 +629,10 @@ def extended_outputs(ro, item, repo_path, out, age_recipient, cfg,
                 "label_submit_error",
                 f"{name} after {len(ids)} batch(es); ids kept in "
                 "labels/batches.json", retryable=False)
-        label_out.update(label_batches=len(ids),
+        label_out.update(label_requests=len(requests),
+                         union_commits=len(union),
+                         nonbot_commits=sum(f[0] for f in frame.values()),
+                         label_batches=len(ids),
                          custom_map_file="labels/custom_map.json.age",
                          custom_map_file_sha256=ro.sha256_file(enc),
                          model=cfg["model"],

@@ -266,8 +266,15 @@ def main():
     assert state["batch_ids"] == ["msgbatch_fake1"] and label_out["label_batches"] == 1
     cmap = json.loads(decrypt(out / "labels" / "custom_map.json.age", key))
     reqs = client.messages.batches.calls[0]
-    assert len(reqs) == 2 * len(seen) == len(cmap)
-    assert {v["sha"] for v in cmap.values()} == seen
+    frame = cmap.pop("_frame")
+    assert frame["cap"] == extended.SAMPLE_CAP and frame["salt"] == extended.SAMPLE_SALT
+    q = frame["quarters"]
+    assert sum(v[0] + v[2] for v in q.values()) == len(seen)       # frame covers every commit
+    assert all(v[1] == min(v[0], extended.SAMPLE_CAP) for v in q.values())
+    assert len(reqs) == len(cmap) == sum(v[1] for v in q.values())  # one `full` call per sampled commit
+    assert {v["call"] for v in cmap.values()} == {"full"}
+    assert {v["sha"] for v in cmap.values()} <= seen
+    assert label_out["label_requests"] == len(reqs)
     assert {r["custom_id"] for r in reqs} == set(cmap)
     for r in reqs:
         assert "temperature" not in r["params"]
@@ -275,7 +282,7 @@ def main():
         call = cmap[r["custom_id"]]["call"]
         txt = r["params"]["messages"][0]["content"]
         assert cmap[r["custom_id"]]["llm_input_sha256"] == hashlib.sha256(txt.encode()).hexdigest()
-        assert (call == "subj") == ("Files changed" not in txt)
+        assert call == "full" and "Files changed" in txt
         for raw in RAW_EMAILS:
             assert raw not in txt, "raw email sent to model"
     assert len({r["custom_id"] for r in reqs}) == len(reqs)
@@ -361,10 +368,12 @@ def main():
     st = {(r["id"], r["status"]) for r in vrows}
     assert ("X9", "commit_missing") in st and ("Y1", "clone_failed") in st
     by_sha_call = {(v["sha"], v["call"]): v["llm_input_sha256"] for v in cmap.values()}
+    matched = 0
     for r in vrows:
-        if r["status"] == "ok":
-            sha = vshas[int(r["id"][1:])]
-            assert r["llm_input_sha256"] == by_sha_call[(sha, r["call"])], r
+        if r["status"] == "ok" and (vshas[int(r["id"][1:])], r["call"]) in by_sha_call:
+            assert r["llm_input_sha256"] == by_sha_call[(vshas[int(r["id"][1:])], r["call"])], r
+            matched += 1
+    assert matched >= 3, matched   # `full` inputs byte-identical to the main pass
     assert summ["status"] == {"ok": 12, "commit_missing": 4, "clone_failed": 4}
     plain = vout.with_suffix(".summary.json").read_text()
     assert "X0" not in plain and "explore" not in plain
@@ -416,5 +425,27 @@ def main():
     print("EXTENDED TESTS PASS")
 
 
+def test_sampling():
+    rows = [{"sha": f"{i:040x}", "month": "2020-0%d" % (1 + i % 6),
+             "bot_flag": "1" if i % 17 == 0 else "0"} for i in range(700)]
+    sel, frame = extended.sample_rows(rows, cap=100)
+    sel2, frame2 = extended.sample_rows(list(reversed(rows)), cap=100)
+    assert [r["sha"] for r in sel] == [r["sha"] for r in sel2] and frame == frame2  # order-free
+    assert set(frame) == {"2020Q1", "2020Q2"}
+    for qq, (n, k, b) in frame.items():
+        assert k == min(n, 100)
+        assert n + b == sum(1 for r in rows if extended.quarter_of(r["month"]) == qq)
+    assert not any(r["bot_flag"] == "1" for r in sel)
+    # the chosen ones are exactly the lowest salted hashes in each quarter
+    for qq in frame:
+        pool = [r for r in rows if extended.quarter_of(r["month"]) == qq and r["bot_flag"] == "0"]
+        want = sorted(pool, key=lambda r: extended.sha256_text(f"{extended.SAMPLE_SALT}|{r['sha']}"))[:100]
+        assert {r["sha"] for r in want} == {r["sha"] for r in sel if extended.quarter_of(r["month"]) == qq}
+    small, f3 = extended.sample_rows(rows[:40], cap=100)      # under the cap: all non-bot kept
+    assert len(small) == sum(1 for r in rows[:40] if r["bot_flag"] == "0")
+    print("sampling ok")
+
+
 if __name__ == "__main__":
+    test_sampling()
     main()
